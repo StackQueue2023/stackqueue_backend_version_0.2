@@ -46,6 +46,14 @@ const {
   getDiagnosticsSummary,
   getLastRequest
 } = require('./services/requestDiagnosticsService');
+const {
+  compressionMiddleware,
+  generalApiLimiter,
+  authLimiter,
+  requestTimeoutAndSlowMonitor
+} = require('./middleware/performanceGuard');
+const cacheService = require('./services/cacheService');
+const { attachWorkspaceWsServer, getWsStats } = require('./services/workspaceWsServer');
 
 // Process-Level Exception & Rejection Handlers — Bulletproof Error Containment
 process.on('unhandledRejection', (reason, promise) => {
@@ -90,11 +98,6 @@ process.on('uncaughtException', async (err) => {
   }
 });
 
-// Connect to MongoDB
-connectDB().catch(err => {
-  systemLogger.warn(`[Initial DB Connect Warning]: ${err.message}`);
-});
-
 const app = express();
 
 // Ensure Database Connection in Serverless / Cold-Start Environments
@@ -115,12 +118,17 @@ app.use(async (req, res, next) => {
 });
 
 // Middleware
+app.set('trust proxy', 1);
+app.use(compressionMiddleware);
 app.use(cors({
   origin: true,
   credentials: true
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
+app.use(requestTimeoutAndSlowMonitor);
+app.use('/api', generalApiLimiter);
+app.use('/api/auth', authLimiter);
 
 // Malformed JSON Syntax Error Guard (Prevents invalid payloads from bubbling up as unhandled server crashes)
 app.use((err, req, res, next) => {
@@ -135,7 +143,7 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
-if (process.env.NODE_ENV !== 'test') {
+if (process.env.NODE_ENV !== 'test' && process.env.NODE_ENV !== 'production') {
   app.use(morgan('dev'));
 }
 
@@ -246,21 +254,18 @@ app.get('/api/monitoring/system-health', (req, res) => {
       host: mongoose.connection.host || 'offline',
       name: mongoose.connection.name || 'stackqueue'
     },
-    schedulers: {
-      batchScheduler: 'active',
-      liveClassReminderScheduler: 'active',
-      feeReminderScheduler: 'active'
-    },
+    schedulers: (() => {
+      try {
+        const { getSchedulerStatus } = require('./services/schedulerManager');
+        return getSchedulerStatus();
+      } catch (_) {
+        return { active: false, databaseReady: mongoose.connection.readyState === 1 };
+      }
+    })(),
     recentEventsCount: recentLogs.length,
     recentEvents: recentLogs
   });
 });
-
-
-const { initBatchScheduler } = require('./services/batchReportScheduler');
-const { initLiveClassReminderScheduler } = require('./services/sessionReminderScheduler');
-const { initFeeReminderScheduler } = require('./services/feeReminderScheduler');
-const { initTrainingReportScheduler } = require('./services/trainingReportScheduler');
 
 // Serve static uploads
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
@@ -291,7 +296,7 @@ app.use('/api/portal', require('./routes/portalRoutes'));
 app.use('/api/domain', require('./routes/domainRoutes'));
 app.use('/api/tutor/domain', require('./routes/tutorDomainRoutes'));
 app.use('/api/admin/syllabus', require('./routes/adminSyllabusRoutes'));
-app.use('/api/admin/domain-management', require('./routes/adminDomainRoutes'));
+app.use('/api/admin/management', require('./routes/adminManagementRoutes'));
 app.use('/api/admin/analytics', require('./routes/adminAnalyticsRoutes'));
 app.use('/api/announcements', require('./routes/announcementRoutes'));
 app.use('/api/tutor/progress', require('./routes/tutorProgressRoutes'));
@@ -302,18 +307,6 @@ app.use('/api/adaptive-questions', require('./routes/adaptiveQuestionRoutes'));
 app.use('/api/workspace', require('./routes/workspaceRoutes'));
 app.use('/api/internship', require('./routes/internshipRoutes'));
 app.use('/api', require('./routes/collegeTrainingSyllabusRoutes'));
-
-// Start schedulers (Only in persistent server / local daemon environments, never in serverless functions)
-if (!process.env.VERCEL) {
-  try {
-    initBatchScheduler();
-    initLiveClassReminderScheduler();
-    initFeeReminderScheduler();
-    initTrainingReportScheduler();
-  } catch (schedErr) {
-    systemLogger.warn(`[Schedulers Init Warning]: ${schedErr.message}`);
-  }
-}
 
 // 404 handler
 app.use((req, res) => {
@@ -370,57 +363,37 @@ app.use((err, req, res, _next) => {
 
 const PORT = process.env.PORT || 5000;
 let server = null;
+let isShuttingDown = false;
 
-// Only listen locally or in standard VM/container environments. In Vercel serverless functions, export app directly.
-if (!process.env.VERCEL) {
-  server = app.listen(PORT, () => {
-    systemLogger.info(`[STACK QUEUE API] Server listening on port ${PORT} in ${process.env.NODE_ENV || 'development'} mode (PID: ${process.pid})`);
+/**
+ * Clean Graceful Shutdown Handler
+ */
+const gracefulShutdown = (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  systemLogger.info(`[Process] Manual stop signal (${signal}) received. Commencing graceful shutdown...`);
 
-    // Configure resilient HTTP timeouts
-    server.keepAliveTimeout = 120000;
-    server.headersTimeout = 125000;
-    server.requestTimeout = 300000;
+  // 1. Stop background schedulers
+  try {
+    const { stopAllSchedulers } = require('./services/schedulerManager');
+    stopAllSchedulers();
+  } catch (_) {}
 
-    // Run startup recovery for any orphaned/stalled generation jobs
-    try {
-      const { autoRecoverStalledJobs } = require('./services/syllabusBackgroundJobService');
-      autoRecoverStalledJobs().catch(() => {});
-    } catch (_) {}
-  });
+  const closeDbAndExit = (code = 0) => {
+    mongoose.connection.close(false).then(() => {
+      systemLogger.info(`[Process] MongoDB connections closed. Terminating process cleanly with code ${code}.`);
+      process.exit(code);
+    }).catch((dbErr) => {
+      systemLogger.warn(`[Process] DB close warning during shutdown: ${dbErr.message}`);
+      process.exit(code);
+    });
+  };
 
-  server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
-      systemLogger.warn(`[Port Conflict] Port ${PORT} is temporarily busy. Retrying in 2 seconds...`);
-      setTimeout(() => {
-        try {
-          server.close();
-        } catch (_) {}
-        server.listen(PORT);
-      }, 2000);
-    } else {
-      systemLogger.fatal(`[Server Listen Error]: ${err.message}`, { stack: err.stack });
-    }
-  });
-
-  // Graceful Manual Stop Handling (Stops ONLY on explicit manual termination)
-  let isShuttingDown = false;
-  const gracefulShutdown = (signal) => {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-    systemLogger.info(`[Process] Manual stop signal (${signal}) received. Commencing graceful shutdown...`);
-
-    // Close HTTP server to stop accepting new requests
+  // 2. Close HTTP server to stop accepting new requests
+  if (server) {
     server.close(() => {
       systemLogger.info('[Process] HTTP server closed gracefully.');
-
-      // Close MongoDB connection cleanly
-      mongoose.connection.close(false).then(() => {
-        systemLogger.info('[Process] MongoDB connections closed. Terminating process cleanly with code 0.');
-        process.exit(0);
-      }).catch((dbErr) => {
-        systemLogger.warn(`[Process] DB close warning during shutdown: ${dbErr.message}`);
-        process.exit(0);
-      });
+      closeDbAndExit(0);
     });
 
     // Force kill if graceful close hangs beyond 5 seconds
@@ -428,12 +401,104 @@ if (!process.env.VERCEL) {
       systemLogger.warn('[Process] Shutdown exceeded 5s timeout. Forcing exit.');
       process.exit(0);
     }, 5000).unref();
-  };
+  } else {
+    closeDbAndExit(0);
+  }
+};
 
-  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+/**
+ * STACK QUEUE Master Server Startup Sequence
+ * 
+ * 1. Load environment variables.
+ * 2. Initialize MongoDB connection.
+ * 3. Wait for successful database connection.
+ * 4. Initialize database-dependent services.
+ * 5. Start all background schedulers exactly once.
+ * 6. Start the HTTP server.
+ * 7. Enable monitoring and health checks.
+ */
+async function startServer(port = process.env.PORT || 5000) {
+  if (process.env.VERCEL) {
+    return null; // Vercel serverless exports the app without listening on a port
+  }
+
+  try {
+    systemLogger.info('[Server Startup] Step 1: Environment variables loaded.');
+
+    // Step 2 & 3: Initialize and wait for successful MongoDB connection
+    systemLogger.info('[Server Startup] Step 2 & 3: Connecting to MongoDB and waiting for readiness...');
+    const { connectWithRetry } = require('./config/db');
+    await connectWithRetry(10, 2000);
+    systemLogger.info('[Server Startup] MongoDB readyState verified as connected (1).');
+
+    // Step 4: Initialize database-dependent services
+    systemLogger.info('[Server Startup] Step 4: Initializing database-dependent services...');
+    try {
+      const { deduplicateColleges } = require('./controllers/adminController');
+      await deduplicateColleges();
+    } catch (dedupErr) {
+      systemLogger.warn(`[Startup DB Service Warning]: ${dedupErr.message}`);
+    }
+
+    // Step 5: Start all background schedulers exactly once (only on primary/worker-0)
+    if (process.env.DISABLE_SCHEDULERS !== 'true') {
+      systemLogger.info('[Server Startup] Step 5: Starting background schedulers exactly once...');
+      const { startAllSchedulers } = require('./services/schedulerManager');
+      startAllSchedulers();
+    } else {
+      systemLogger.info('[Server Startup] Step 5: Background schedulers skipped on secondary cluster worker.');
+    }
+
+    // Step 6: Start the HTTP server with high-concurrency TCP backlog (2048)
+    return await new Promise((resolve, reject) => {
+      server = app.listen(port, '0.0.0.0', 2048, () => {
+        const assignedPort = server.address()?.port || port;
+        systemLogger.info(`[Server Startup] Step 6: HTTP server listening on port ${assignedPort} in ${process.env.NODE_ENV || 'development'} mode (PID: ${process.pid})`);
+
+        server.keepAliveTimeout = 120000;
+        server.headersTimeout = 125000;
+        server.requestTimeout = 300000;
+
+        // Attach real-time incremental workspace WebSocket server
+        attachWorkspaceWsServer(server);
+
+        // Step 7: Enable monitoring and health checks
+        systemLogger.info('[Server Startup] Step 7: Monitoring and health checks active and ready.');
+        resolve(server);
+      });
+
+      server.on('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+          systemLogger.warn(`[Port Conflict] Port ${port} is temporarily busy. Retrying in 2 seconds...`);
+          setTimeout(() => {
+            try {
+              if (server) server.close();
+            } catch (_) {}
+            server.listen(port);
+          }, 2000);
+        } else {
+          systemLogger.fatal(`[Server Listen Error]: ${err.message}`, { stack: err.stack });
+          reject(err);
+        }
+      });
+
+      process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+      process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    });
+  } catch (err) {
+    systemLogger.fatal(`[Server Startup Fatal]: ${err.message}`, { stack: err.stack });
+    process.exit(1);
+  }
+}
+
+// Automatically start server when executed directly as the main script
+if (!process.env.VERCEL && require.main === module) {
+  startServer().catch(err => {
+    systemLogger.fatal(`[Unhandled Startup Error]: ${err.message}`);
+  });
 }
 
 module.exports = app;
 module.exports.app = app;
 module.exports.server = server;
+module.exports.startServer = startServer;

@@ -96,7 +96,24 @@ const studentDomainProgressSchema = new mongoose.Schema({
     textAnswer: { type: String, default: '' },
     fileUrl: { type: String, default: '' },
     githubUrl: { type: String, default: '' },
+    figmaUrl: { type: String, default: '' },
     submittedAt: { type: Date, default: null }
+  },
+  creativeWorkspace: {
+    workspaceType: { type: String, default: '' },
+    draftDocument: { type: mongoose.Schema.Types.Mixed, default: null },
+    lastSavedAt: { type: Date, default: null },
+    version: { type: Number, default: 1 },
+    history: [{
+      version: Number,
+      workspaceType: String,
+      documentSnapshot: mongoose.Schema.Types.Mixed,
+      textAnswer: String,
+      externalUrl: String,
+      attachmentUrl: String,
+      evaluation: mongoose.Schema.Types.Mixed,
+      savedAt: { type: Date, default: Date.now }
+    }]
   },
   tutorFeedback: {
     type: String,

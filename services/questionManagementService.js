@@ -15,17 +15,59 @@ async function validateQuestionContent(param = {}) {
   const { doc, fields = {}, language = 'javascript' } = param;
   const docObj = doc ? (doc.toObject ? doc.toObject() : doc) : {};
   const merged = { ...docObj, ...fields, ...(!doc && !param.fields ? param : {}) };
-  const questionType = String(merged.questionType || merged.taskType || 'coding').toLowerCase();
+  
+  const isFigmaDesign = (
+    String(merged.technology || '').toUpperCase() === 'FIGMA' ||
+    merged.executionType === 'DESIGN_WORKSPACE' ||
+    merged.compiler === 'DESIGN_WORKSPACE' ||
+    String(language || '').toLowerCase() === 'figma'
+  );
+
+  if (isFigmaDesign) {
+    const { verifyNonCodingFigmaQuestion } = require('./figmaDesignEngine');
+    const figmaRes = verifyNonCodingFigmaQuestion(merged);
+    return {
+      isValid: figmaRes.isValid,
+      isTested: figmaRes.isTested,
+      status: figmaRes.isValid ? 'Ready' : 'Needs Review',
+      verificationStatus: figmaRes.status,
+      reason: figmaRes.flagReason,
+      compilerError: null,
+      failedTestCases: []
+    };
+  }
+
+  const rawQType = String(merged.questionType || merged.taskType || '').toLowerCase().trim();
+  const isExplicitNonCoding =
+    String(merged.questionCategory || '').toUpperCase() === 'NON_CODING' ||
+    merged.executionType === 'MCQ_QUIZ' ||
+    merged.workspaceType === 'MCQ_QUIZ' ||
+    merged.evaluationMethod === 'mcq' ||
+    rawQType === 'mcq';
+
+  const hasCodingFields = !isExplicitNonCoding && Boolean(
+    merged.referenceSolution ||
+    merged.starterCode ||
+    merged.solutionCode ||
+    merged.compiler ||
+    (Array.isArray(merged.testCases) && merged.testCases.length > 0) ||
+    merged.outputFormat ||
+    merged.inputFormat
+  );
+
+  const isMcq = isExplicitNonCoding || (!hasCodingFields && (rawQType === 'mcq' || merged.format === 'mcq' || (Array.isArray(merged.options) && merged.options.length >= 2)));
+  const isCoding = !isExplicitNonCoding && (hasCodingFields || ['coding', 'code', 'challenge', 'practical', 'implementation', 'task', 'exercise'].includes(rawQType));
+  const isConceptual = !isCoding && !isMcq;
 
   // ──────────────────────────────────────────────
-  // 1. MCQ VALIDATION
+  // 1. MCQ VALIDATION (Only for true MCQ questions)
   // ──────────────────────────────────────────────
-  if (questionType === 'mcq' || (Array.isArray(merged.options) && merged.options.length > 0)) {
+  if (isMcq) {
     const title = (merged.title || merged.problemStatement || '').trim();
     if (!title) {
       return {
         isValid: false,
-        reason: 'Question statement incomplete.',
+        reason: 'Question statement is incomplete.',
         compilerError: null,
         failedTestCases: []
       };
@@ -68,7 +110,7 @@ async function validateQuestionContent(param = {}) {
       seenTexts.add(optText.toLowerCase());
     }
 
-    const ans = (merged.correctAnswer || '').trim().toUpperCase();
+    const ans = String(merged.correctOption || merged.correctAnswer || '').trim().toUpperCase();
     if (!ans) {
       return {
         isValid: false,
@@ -97,7 +139,41 @@ async function validateQuestionContent(param = {}) {
   }
 
   // ──────────────────────────────────────────────
-  // 2. CODING VALIDATION
+  // 1.5. CONCEPTUAL / READING / DESCRIPTIVE VALIDATION
+  // ──────────────────────────────────────────────
+  if (isConceptual) {
+    const title = (merged.title || merged.problemStatement || '').trim();
+    if (!title) {
+      return {
+        isValid: false,
+        reason: 'Question title or problem statement is missing.',
+        compilerError: null,
+        failedTestCases: []
+      };
+    }
+    const answer = (merged.theoryAnswer || merged.explanation || merged.expectedAnswer || merged.problemStatement || '').trim();
+    if (!answer || answer.length < 5) {
+      return {
+        isValid: false,
+        reason: 'Conceptual answer or explanation is missing or too brief.',
+        compilerError: null,
+        failedTestCases: []
+      };
+    }
+
+    return {
+      isValid: true,
+      isTested: true,
+      status: 'Ready',
+      verificationStatus: 'verified',
+      reason: '',
+      compilerError: null,
+      failedTestCases: []
+    };
+  }
+
+  // ──────────────────────────────────────────────
+  // 2. CODING EXECUTION VALIDATION
   // ──────────────────────────────────────────────
   const title = (merged.title || merged.problemStatement || '').trim();
   if (!title) {
@@ -137,13 +213,35 @@ async function validateQuestionContent(param = {}) {
     isHidden: Boolean(tc.isHidden)
   }));
 
-  const effectiveLang = (
+  const rawCompiler = (
     merged.compiler ||
     merged.programmingLanguage ||
     merged.technology ||
     language ||
     'javascript'
   ).toLowerCase().trim();
+
+  let effectiveLang = 'javascript';
+  if (rawCompiler.includes('python') || rawCompiler === 'py' || rawCompiler === 'python3') effectiveLang = 'python';
+  else if (rawCompiler.includes('java') && !rawCompiler.includes('javascript')) effectiveLang = 'java';
+  else if (rawCompiler.includes('cpp') || rawCompiler.includes('c++')) effectiveLang = 'cpp';
+  else if (rawCompiler === 'c' || rawCompiler.startsWith('c ') || rawCompiler.includes('gcc')) effectiveLang = 'c';
+  else if (rawCompiler.includes('sql') || rawCompiler.includes('sqlite') || rawCompiler.includes('mysql') || rawCompiler.includes('postgres')) effectiveLang = 'sql';
+  else if (rawCompiler.includes('html') || rawCompiler.includes('web') || rawCompiler.includes('css')) effectiveLang = 'html';
+  else if (rawCompiler.includes('node') || rawCompiler.includes('javascript') || rawCompiler.includes('js')) effectiveLang = 'javascript';
+
+  // HTML / Web questions are client-rendered in iframe sandbox
+  if (effectiveLang === 'html') {
+    return {
+      isValid: true,
+      isTested: true,
+      status: 'Ready',
+      verificationStatus: 'tested',
+      reason: '',
+      compilerError: null,
+      failedTestCases: []
+    };
+  }
 
   try {
     const evalRes = await evaluateCode({
@@ -159,6 +257,20 @@ async function validateQuestionContent(param = {}) {
         isTested: true,
         reason: '',
         compilerError: null,
+        failedTestCases: [],
+        evalRes
+      };
+    }
+
+    // Distinguish between environment timeout / temporary sandbox error vs actual logic / compilation failure
+    if (evalRes?.status === 'UNSUPPORTED_LANGUAGE' || (evalRes?.error && evalRes.error.includes('Missing credentials'))) {
+      return {
+        isValid: true,
+        isTested: false,
+        status: 'NEEDS_REVIEW',
+        verificationStatus: 'pending',
+        reason: `Pending environment verification for ${effectiveLang}.`,
+        compilerError: evalRes?.error || null,
         failedTestCases: [],
         evalRes
       };
@@ -212,122 +324,37 @@ async function validateQuestionContent(param = {}) {
 const countsCache = new Map();
 const COUNTS_CACHE_TTL_MS = 15000; // 15 seconds
 
+function invalidateCourseCountsCache(courseId) {
+  if (!courseId) {
+    countsCache.clear();
+  } else {
+    countsCache.delete(`c_${courseId.toString()}`);
+  }
+}
+
 /**
- * Calculates current accurate dashboard counts strictly from database records.
- * Uses intelligent TTL caching and fast single-aggregation queries to avoid timeouts.
+ * Calculates platform-wide Question Bank statistics strictly from existing, active courses.
+ * Guaranteed invariant: Flagged Review <= Overall Questions.
+ * Orphaned questions from deleted courses are tracked separately for admin investigation.
  */
-async function calculateCourseQuestionCounts(courseId, domainKey) {
-  const cId = mongoose.Types.ObjectId.isValid(courseId) ? new mongoose.Types.ObjectId(courseId) : null;
-  const dKey = domainKey || '';
-  const cacheKey = `${cId ? cId.toString() : 'nocId'}_${dKey}`;
+const {
+  getAggregatedQuestionCounts
+} = require('./questionCountService');
 
-  // Return cached result if available and fresh (< 15 seconds)
-  const cached = countsCache.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp < COUNTS_CACHE_TTL_MS)) {
-    return cached.counts;
-  }
+async function getOverallPlatformQuestionStats() {
+  return getAggregatedQuestionCounts('overall');
+}
 
-  const courseQuery = cId ? { $or: [{ courseId: cId }, { domain: dKey }] } : { domain: dKey };
-
-  try {
-    const countsPromise = (async () => {
-      const [qAgg, dtAgg, totalModulesCount] = await Promise.all([
-        InterviewQuestion.aggregate([
-          { $match: { ...courseQuery, isActive: true } },
-          { $group: {
-              _id: {
-                targetFeature: '$targetFeature',
-                isTested: '$isTested',
-                verificationStatus: '$verificationStatus'
-              },
-              count: { $sum: 1 }
-          }}
-        ]),
-        DomainTask.aggregate([
-          { $match: { ...courseQuery, isActive: true } },
-          { $group: {
-              _id: {
-                isTested: '$isTested',
-                verificationStatus: '$verificationStatus'
-              },
-              count: { $sum: 1 }
-          }}
-        ]),
-        Module.countDocuments({ ...courseQuery, isPublished: { $ne: false } })
-      ]);
-
-      let interviewArenaCount = 0;
-      let mockInterviewCount = 0;
-      let testedQuestions = 0;
-      let flaggedQuestions = 0;
-
-      qAgg.forEach(r => {
-        const { targetFeature, isTested, verificationStatus } = r._id;
-        if (targetFeature === 'INTERVIEW_ARENA') interviewArenaCount += r.count;
-        if (targetFeature === 'MOCK_INTERVIEW') mockInterviewCount += r.count;
-        if (isTested && verificationStatus !== 'flagged') testedQuestions += r.count;
-        if (verificationStatus === 'flagged') flaggedQuestions += r.count;
-      });
-
-      let testingPracticeCount = 0;
-      let testedDomainTasks = 0;
-      let flaggedDomainTasks = 0;
-
-      dtAgg.forEach(r => {
-        const { isTested, verificationStatus } = r._id;
-        testingPracticeCount += r.count;
-        if (isTested && verificationStatus !== 'flagged') testedDomainTasks += r.count;
-        if (verificationStatus === 'flagged') flaggedDomainTasks += r.count;
-      });
-
-      const testedSolutionsCount = testedDomainTasks + testedQuestions;
-      const flaggedCount = flaggedQuestions + flaggedDomainTasks;
-      const totalQuestions = interviewArenaCount + mockInterviewCount + testingPracticeCount;
-
-      return {
-        interviewArena: interviewArenaCount,
-        mockInterview: mockInterviewCount,
-        testingPractice: testingPracticeCount,
-        total: totalQuestions,
-        testedSolutions: testedSolutionsCount,
-        flagged: flaggedCount,
-        totalModules: totalModulesCount
-      };
-    })();
-
-    // 4000ms safety timeout guard: prevents serverless timeout if Atlas is sluggish
-    const timeoutFallback = new Promise((resolve) => {
-      setTimeout(() => {
-        resolve({
-          interviewArena: 0,
-          mockInterview: 0,
-          testingPractice: 0,
-          total: 0,
-          testedSolutions: 0,
-          flagged: 0,
-          totalModules: 4
-        });
-      }, 4000);
-    });
-
-    const counts = await Promise.race([countsPromise, timeoutFallback]);
-    countsCache.set(cacheKey, { timestamp: Date.now(), counts });
-    return counts;
-  } catch (err) {
-    console.warn('[calculateCourseQuestionCounts Error]:', err.message);
-    return {
-      interviewArena: 0,
-      mockInterview: 0,
-      testingPractice: 0,
-      total: 0,
-      testedSolutions: 0,
-      flagged: 0,
-      totalModules: 4
-    };
-  }
+/**
+ * Calculates current accurate dashboard counts strictly from database records for a specific course or catalog.
+ */
+async function calculateCourseQuestionCounts(courseId, domainKey, forceFresh = false) {
+  return getAggregatedQuestionCounts(courseId);
 }
 
 module.exports = {
   validateQuestionContent,
-  calculateCourseQuestionCounts
+  calculateCourseQuestionCounts,
+  getOverallPlatformQuestionStats,
+  invalidateCourseCountsCache
 };

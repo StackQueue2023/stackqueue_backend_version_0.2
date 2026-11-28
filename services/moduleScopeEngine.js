@@ -190,6 +190,121 @@ const CONCEPT_RULES = [
     key: 'capstone_project',
     label: 'Module/Course Integration Project',
     match: /\b(console\s+application|gui\s+project|real\s*time\s+application|capstone|end-to-end\s+application|fullstack\s+client-server)\b/i
+  },
+  {
+    key: 'java_enum',
+    label: 'Java Enum & Enumerations',
+    match: /\b(enum\b|enums\b|enumerations?|java\s+enum)\b/i
+  },
+  {
+    key: 'networking_sockets',
+    label: 'Networking & Socket Programming',
+    match: /\b(networking|sockets?|serversocket|tcp|client\s*-\s*server|port\s+binding)\b/i
+  },
+  {
+    key: 'java_streams',
+    label: 'Stream API & Lambda Operations',
+    match: /\b(stream\b|streams\b|stream\s+api|filter\b|map\b|collectors?)\b/i
+  },
+  {
+    key: 'servlets_basics',
+    label: 'Servlet Basics & HTTP Architecture',
+    match: /\b(servlet\s+basics|httpservlet|doget|dopost|servletconfig|servletcontext)\b/i
+  },
+  {
+    key: 'web_terminology',
+    label: 'Web Terminology & Server-Side Programming',
+    match: /\b(web\s+terminology|need\s+of\s+server\s*-\s*side|server\s*-\s*side\s+programming)\b/i
+  },
+  {
+    key: 'servlet_lifecycle',
+    label: 'Servlet Life Cycle',
+    match: /\b(servlet\s+life\s+cycle|lifecycle|init\b|service\b|destroy\b)\b/i
+  },
+  {
+    key: 'servlet_web_xml',
+    label: 'Servlet Hello World & Deployment Descriptor Web.xml',
+    match: /\b(deployment\s+descriptor|web\.xml|url-pattern|servlet-mapping|hello\s+world\s+application)\b/i
+  },
+  {
+    key: 'servlet_api_annotations',
+    label: 'Servlets Annotations, Directives, Request & Response',
+    match: /\b(servlets?\s+annotations?|directives?|httpservletrequest|httpservletresponse|getparameter)\b/i
+  },
+  {
+    key: 'design_patterns',
+    label: 'Design Patterns',
+    match: /\b(design\s+patterns?|singleton|factory|dao\b|mvc\b|builder\s+pattern)\b/i
+  },
+  {
+    key: 'maven_build',
+    label: 'Build Tool - MAVEN',
+    match: /\b(build\s+tool|maven|pom\.xml|dependencies|plugins)\b/i
+  },
+  {
+    key: 'jsp_basics',
+    label: 'JSP Basics & Architecture',
+    match: /\b(jsp\s+basics|jsp\s+architecture|scriplet|scriptlet|declaration\s+tag)\b/i
+  },
+  {
+    key: 'jstl_tags',
+    label: 'JSTL - JSP Standard Tag Library',
+    match: /\b(jstl|jsp\s+standard\s+tag\s+library|c:foreach|c:if|c:choose|taglib)\b/i
+  },
+  {
+    key: 'jsp_jdbc_mysql',
+    label: 'JSP Registration Form JDBC - MySQL, Apache Tomcat',
+    match: /\b(jsp\s+registration|mysql|apache\s+tomcat|datasource|connection\s+pool)\b/i
+  },
+  {
+    key: 'xml_processing',
+    label: 'XML Processing & Extensible Markup',
+    match: /\b(xml\b|extensible\s+markup|xml\s+parsing|dom\s+parser|sax\s+parser)\b/i
+  },
+  {
+    key: 'ejb_enterprise',
+    label: 'EJB (Enterprise JavaBeans)',
+    match: /\b(ejb|enterprise\s+javabeans|stateless|stateful|session\s+beans?)\b/i
+  },
+  {
+    key: 'spring_framework',
+    label: 'Introduction to Spring Framework',
+    match: /\b(spring\s+framework|spring\s+core|applicationcontext|beans?)\b/i
+  },
+  {
+    key: 'spring_di_ioc',
+    label: 'Dependency Injection (DI) and Inversion of Control (IoC)',
+    match: /\b(dependency\s+injection|inversion\s+of\s+control|ioc\b|di\b|@autowired)\b/i
+  },
+  {
+    key: 'spring_mvc',
+    label: 'Spring MVC Web Applications',
+    match: /\b(spring\s+mvc|@controller|@requestmapping|@getmapping|@postmapping|modelandview)\b/i
+  },
+  {
+    key: 'spring_boot',
+    label: 'Spring Boot Rapid Application Development',
+    match: /\b(spring\s+boot|@springbootapplication|application\.properties|starter\s+dependencies)\b/i
+  },
+  {
+    key: 'hibernate_orm',
+    label: 'Hibernate ORM (Object - Relational Mapping)',
+    match: /\b(hibernate|orm\b|object\s*-\s*relational|sessionfactory|@entity|hql\b)\b/i
+  },
+  {
+    key: 'junit_mockito',
+    label: 'JUnit - Mockito Framework',
+    match: /\b(junit|mockito|testing\s+framework|@test|assert|mocking|verify)\b/i
+  },
+  {
+    key: 'enterprise_project',
+    label: 'Enterprise Capstone Project',
+    match: /\b(project\b|until\s+completed|capstone|enterprise\s+project)\b/i
+  },
+  {
+    key: 'mock_interview',
+    label: 'Mock Interview & Assessment',
+    match: /\b(mock\s+interview|interview\s+readiness|technical\s+assessment)\b/i
   }
 ];
 
@@ -244,6 +359,33 @@ function resolveModuleLanguage(course, mod) {
     domainKey: course?.slug || course?.domain || ''
   });
 
+  // 1. Content-first priority: check specific technology from actual module topics & title
+  if (modStr.includes('angular') || modStr.includes('typescript') || modStr.includes('@component') || modStr.includes('rxjs')) {
+    return { language: 'javascript', compiler: 'JavaScript (Node.js)', technology: 'Angular' };
+  }
+  if (modStr.includes('react') || modStr.includes('jsx') || modStr.includes('usestate') || modStr.includes('useeffect')) {
+    return { language: 'javascript', compiler: 'JavaScript (Node.js)', technology: 'React' };
+  }
+  if (modStr.includes('python') || modStr.includes('django') || modStr.includes('flask') || modStr.includes('pandas') || modStr.includes('numpy')) {
+    return { language: 'python', compiler: 'Python (3.11)', technology: detected.name || 'Python' };
+  }
+  if (modStr.includes('sql') || modStr.includes('database') || modStr.includes('queries') || modStr.includes('rdbms')) {
+    return { language: 'sql', compiler: 'SQLite / ANSI SQL', technology: detected.name || 'SQL' };
+  }
+  if (modStr.includes('cpp') || modStr.includes('c++')) {
+    return { language: 'cpp', compiler: 'C++ (GCC 13)', technology: detected.name || 'C++' };
+  }
+  if (/(?:^|\W)c(?:\W|$)/.test(modStr) && !modStr.includes('css') && !modStr.includes('react') && modStr.includes('pointer')) {
+    return { language: 'c', compiler: 'C (GCC 13)', technology: detected.name || 'C Programming' };
+  }
+  if (modStr.includes('java') && !modStr.includes('javascript')) {
+    return { language: 'java', compiler: 'Java (JDK 22)', technology: detected.name || 'Core Java' };
+  }
+
+  // 2. Secondary fallback: Use Course-level domain for generic topics
+  if (courseStr.includes('angular') || courseStr.includes('typescript')) {
+    return { language: 'javascript', compiler: 'JavaScript (Node.js)', technology: 'Angular' };
+  }
   if (courseStr.includes('python') || courseStr.includes('data science') || courseStr.includes('datascience') || courseStr.includes('machine learning')) {
     return { language: 'python', compiler: 'Python (3.11)', technology: detected.name || 'Python' };
   }

@@ -163,13 +163,102 @@ function parseCsv(text) {
 /**
  * Intelligent Column Detection based on Header Keywords
  */
+function escapeRegex(str) {
+  return String(str || '').replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+}
+
+function isDateLikeValue(val) {
+  const s = String(val || '').trim();
+  if (!s) return false;
+  return /\d{1,2}[./-]\d{1,2}[./-]\d{2,4}/.test(s) || /^\d{4}[./-]\d{1,2}[./-]\d{1,2}/.test(s);
+}
+
+function parseCommencementDateRange(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return { startDate: '', endDate: '', displayRange: '' };
+  const parts = clean.split(/\s*(?:\bto\b|[-–—])\s*/i).map(p => p.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    return {
+      startDate: parts[0],
+      endDate: parts[parts.length - 1],
+      displayRange: `${parts[0]} - ${parts[parts.length - 1]}`
+    };
+  }
+  return { startDate: clean, endDate: '', displayRange: clean };
+}
+
+// Per-course in-process mutex to serialize concurrent batch creation for the same course
+const courseBatchLocks = new Map();
+async function withCourseBatchLock(courseName, fn) {
+  const key = String(courseName || 'general').trim().toLowerCase();
+  const prev = courseBatchLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => { release = resolve; });
+  courseBatchLocks.set(key, next);
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    release();
+    if (courseBatchLocks.get(key) === next) {
+      courseBatchLocks.delete(key);
+    }
+  }
+}
+
+/**
+ * Computes the next sequential batch number and name for a course:
+ * Format: "[Course Name] Internship Batch [Sequential Number]"
+ * Uses highest existing batch sequence number + 1 for that specific course.
+ */
+async function getNextBatchSequenceForCourse(courseName) {
+  const cleanCourse = String(courseName || '').trim();
+  const existingBatches = await InternshipBatch.find({
+    courseName: { $regex: new RegExp(`^${escapeRegex(cleanCourse)}$`, 'i') }
+  }).select('batchName batchSequence').lean();
+
+  let maxSeq = 0;
+  for (const b of existingBatches) {
+    if (typeof b.batchSequence === 'number' && !Number.isNaN(b.batchSequence) && b.batchSequence > maxSeq) {
+      maxSeq = b.batchSequence;
+    }
+    const match = String(b.batchName || '').match(/\bBatch\s+(\d+)\s*$/i);
+    if (match && match[1]) {
+      const n = parseInt(match[1], 10);
+      if (!Number.isNaN(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+
+  let nextSeq = maxSeq + 1;
+  while (true) {
+    const candidateName = `${cleanCourse} Internship Batch ${nextSeq}`;
+    const dup = await InternshipBatch.exists({
+      batchName: { $regex: new RegExp(`^${escapeRegex(candidateName)}$`, 'i') }
+    });
+    if (!dup) {
+      return { batchSequence: nextSeq, batchName: candidateName };
+    }
+    nextSeq++;
+  }
+}
+
 function identifyColumns(headerRow) {
   const mapping = {
+    timestampIdx: -1,
     nameIdx: -1,
-    emailIdx: -1,
-    phoneIdx: -1,
-    courseIdx: -1,
     collegeIdx: -1,
+    academicYearIdx: -1,
+    academicDegreeIdx: -1,
+    photoIdx: -1,
+    emailIdx: -1,
+    registerNumberIdx: -1,
+    phoneIdx: -1,
+    commencementDateIdx: -1,
+    internshipDomainIdx: -1,
+    preferredTimingsIdx: -1,
+    internshipModeIdx: -1,
+    paymentScreenshotIdx: -1,
+    courseIdx: -1,
     deptIdx: -1,
     batchIdx: -1,
     feeIdx: -1,
@@ -177,37 +266,127 @@ function identifyColumns(headerRow) {
     pendingIdx: -1,
     statusIdx: -1,
     dateIdx: -1,
+    durationIdx: -1,
     refIdx: -1
   };
 
   headerRow.forEach((col, idx) => {
-    const h = col.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const h = String(col || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Name matchers
-    if (mapping.nameIdx === -1 && /^(name|studentname|candidatename|fullname|student|candidat)$/.test(h)) {
-      mapping.nameIdx = idx;
-    } else if (mapping.nameIdx === -1 && h.includes('name') && !h.includes('course') && !h.includes('college')) {
-      mapping.nameIdx = idx;
+    if (mapping.timestampIdx === -1 && (h === 'timestamp' || h.includes('timestamp'))) {
+      mapping.timestampIdx = idx;
+      return;
     }
 
-    // Email matchers
+    // Commencement Date / Duration matchers first so date columns are never confused with Course
+    if (
+      mapping.commencementDateIdx === -1 &&
+      (h.includes('commencement') || h.includes('fromdatetodate') || (h.includes('internship') && h.includes('date')) || h.includes('daterange'))
+    ) {
+      mapping.commencementDateIdx = idx;
+      return;
+    }
+    if (mapping.durationIdx === -1 && (h.includes('duration') || h.includes('period'))) {
+      mapping.durationIdx = idx;
+      return;
+    }
+
+    // Course Name (strictly Course, never Domain or Degree or Date)
+    if (
+      mapping.courseIdx === -1 &&
+      !h.includes('date') &&
+      !h.includes('duration') &&
+      !h.includes('period') &&
+      !h.includes('fee') &&
+      !h.includes('batch') &&
+      !h.includes('domain') &&
+      !h.includes('degree') &&
+      (h === 'coursename' || h === 'course' || h.includes('course'))
+    ) {
+      mapping.courseIdx = idx;
+      return;
+    }
+
+    // Internship Domain (separate from Course Name)
+    if (
+      mapping.internshipDomainIdx === -1 &&
+      (h === 'internshipdomain' || h === 'domain' || (h.includes('domain') && !h.includes('course')))
+    ) {
+      mapping.internshipDomainIdx = idx;
+      return;
+    }
+
+    // Student Name
+    if (mapping.nameIdx === -1 && /^(name|studentname|studentsname|candidatename|fullname|student)$/.test(h)) {
+      mapping.nameIdx = idx;
+      return;
+    }
+    if (mapping.nameIdx === -1 && h.includes('name') && !h.includes('course') && !h.includes('college') && !h.includes('batch')) {
+      mapping.nameIdx = idx;
+      return;
+    }
+
+    // College Register No. (check BEFORE College Name so it is never confused with College Name)
+    if (mapping.registerNumberIdx === -1 && (h.includes('register') || h.includes('regno') || h.includes('regnumber') || h.includes('rollno'))) {
+      mapping.registerNumberIdx = idx;
+      return;
+    }
+
+    // College Name
+    if (
+      mapping.collegeIdx === -1 &&
+      (h.includes('college') || h.includes('institution') || h.includes('university') || h.includes('campus'))
+    ) {
+      mapping.collegeIdx = idx;
+      return;
+    }
+
+    // Academic Year
+    if (mapping.academicYearIdx === -1 && (h.includes('academicyear') || h === 'year' || h.includes('studyyear'))) {
+      mapping.academicYearIdx = idx;
+      return;
+    }
+
+    // Academic Degree
+    if (mapping.academicDegreeIdx === -1 && (h.includes('academicdegree') || h.includes('degree') || h.includes('qualification'))) {
+      mapping.academicDegreeIdx = idx;
+      return;
+    }
+
+    // Passport Size Photo
+    if (mapping.photoIdx === -1 && (h.includes('photo') || h.includes('passport') || h.includes('avatar'))) {
+      mapping.photoIdx = idx;
+      return;
+    }
+
+    // Email ID
     if (mapping.emailIdx === -1 && (h.includes('email') || h.includes('mail'))) {
       mapping.emailIdx = idx;
+      return;
     }
 
-    // Phone matchers
+    // Mobile Number
     if (mapping.phoneIdx === -1 && (h.includes('phone') || h.includes('mobile') || h.includes('contact') || h.includes('whatsapp') || h === 'phno')) {
       mapping.phoneIdx = idx;
+      return;
     }
 
-    // Course / Domain matchers
-    if (mapping.courseIdx === -1 && (h.includes('course') || h.includes('domain') || h.includes('internship') || h.includes('technology') || h.includes('stream') || h.includes('track'))) {
-      mapping.courseIdx = idx;
+    // Internship Preferred Timings
+    if (mapping.preferredTimingsIdx === -1 && (h.includes('timing') || h.includes('preferredtime') || h.includes('slot'))) {
+      mapping.preferredTimingsIdx = idx;
+      return;
     }
 
-    // College / Institution matchers
-    if (mapping.collegeIdx === -1 && (h.includes('college') || h.includes('institution') || h.includes('university') || h.includes('campus'))) {
-      mapping.collegeIdx = idx;
+    // Mode of Internship
+    if (mapping.internshipModeIdx === -1 && (h.includes('modeofinternship') || h === 'mode' || h.includes('internshipmode'))) {
+      mapping.internshipModeIdx = idx;
+      return;
+    }
+
+    // Payment Screenshot
+    if (mapping.paymentScreenshotIdx === -1 && (h.includes('screenshot') || h.includes('paymentproof'))) {
+      mapping.paymentScreenshotIdx = idx;
+      return;
     }
 
     // Department matchers
@@ -313,7 +492,7 @@ function generateSecureTemporaryPassword(length = 12) {
 /**
  * Core Service: Preview Google Sheet, parse records, and validate against database
  */
-async function previewGoogleSheet(googleSheetUrl) {
+async function previewGoogleSheet(googleSheetUrl, options = {}) {
   const { sheetId, gid, csvText } = await fetchSheetCsv(googleSheetUrl);
   const rows = parseCsv(csvText);
 
@@ -331,21 +510,89 @@ async function previewGoogleSheet(googleSheetUrl) {
     );
   }
 
-  // Detect dominant course/domain from data rows
+  // Detect dominant internship domain separately from Course Name
+  let detectedInternshipDomain = '';
+  for (const r of dataRows) {
+    const domVal = colMap.internshipDomainIdx !== -1 ? (r[colMap.internshipDomainIdx] || '').trim() : '';
+    if (domVal && !isDateLikeValue(domVal)) {
+      detectedInternshipDomain = domVal;
+      break;
+    }
+  }
+
+  // Detect dominant course from "Course name" column (ignoring any date-like values!)
   const courseCounts = {};
   dataRows.forEach(r => {
     const c = colMap.courseIdx !== -1 ? (r[colMap.courseIdx] || '').trim() : '';
-    if (c) {
+    if (c && !isDateLikeValue(c)) {
       courseCounts[c] = (courseCounts[c] || 0) + 1;
     }
   });
 
-  let detectedCourse = 'General Internship';
-  let maxCount = 0;
-  for (const [c, count] of Object.entries(courseCounts)) {
-    if (count > maxCount) {
-      maxCount = count;
-      detectedCourse = c;
+  const overrideClean = (options.courseOverride || '').trim();
+  if (overrideClean && isDateLikeValue(overrideClean)) {
+    throw new Error('Course Name cannot be a date range. Please enter a valid course name (e.g. Java, Python, Cyber Security).');
+  }
+
+  let detectedCourse = overrideClean || 'Not Assigned';
+  if (detectedCourse === 'Not Assigned') {
+    let maxCount = 0;
+    for (const [c, count] of Object.entries(courseCounts)) {
+      if (count > maxCount) {
+        maxCount = count;
+        detectedCourse = c;
+      }
+    }
+  }
+
+  // Fallback: if sheet has no separate "Course name" column, derive clean course name from "Internship Domain" (strip "- Rs 1200" suffix)
+  if ((detectedCourse === 'Not Assigned' || !detectedCourse) && detectedInternshipDomain) {
+    const cleanedFromDomain = detectedInternshipDomain
+      .replace(/\s*[-–—]\s*(?:rs\.?|inr|₹)?\s*\d[\d,.]*\s*$/i, '')
+      .trim();
+    if (cleanedFromDomain && !isDateLikeValue(cleanedFromDomain)) {
+      detectedCourse = cleanedFromDomain;
+    }
+  }
+
+  if (!detectedCourse || detectedCourse === 'Not Assigned' || isDateLikeValue(detectedCourse)) {
+    throw new Error(
+      'Course Name is missing or invalid in the Google Sheet. Please ensure the "Course name" column has a valid course title (e.g. Java, Python, Cyber Security) or specify it in Course Override.'
+    );
+  }
+
+  // Detect commencement date range / duration separately from Course Name
+  let detectedDuration = '';
+  let detectedStartDate = '';
+  let detectedEndDate = '';
+  for (const r of dataRows) {
+    const rawRange =
+      (colMap.commencementDateIdx !== -1 ? (r[colMap.commencementDateIdx] || '').trim() : '') ||
+      (colMap.durationIdx !== -1 ? (r[colMap.durationIdx] || '').trim() : '') ||
+      (colMap.dateIdx !== -1 ? (r[colMap.dateIdx] || '').trim() : '');
+    if (rawRange) {
+      const parsedRange = parseCommencementDateRange(rawRange);
+      detectedDuration = parsedRange.displayRange || rawRange;
+      detectedStartDate = parsedRange.startDate;
+      detectedEndDate = parsedRange.endDate;
+      break;
+    }
+  }
+
+  // Detect primary / unique College Name(s) from College Name column
+  const collegeCounts = {};
+  dataRows.forEach(r => {
+    const colVal = colMap.collegeIdx !== -1 ? (r[colMap.collegeIdx] || '').trim() : '';
+    if (colVal && !isDateLikeValue(colVal)) {
+      collegeCounts[colVal] = (collegeCounts[colVal] || 0) + 1;
+    }
+  });
+  let detectedCollegeName = '';
+  let maxColCount = 0;
+  for (const [colVal, count] of Object.entries(collegeCounts)) {
+    if (count > maxColCount) {
+      maxColCount = count;
+      detectedCollegeName = colVal;
     }
   }
 
@@ -357,22 +604,26 @@ async function previewGoogleSheet(googleSheetUrl) {
     ]
   });
 
-  // Calculate next sequential batch number for this course
-  let batchSequence = 1;
-  const courseBatchCount = await InternshipBatch.countDocuments({
-    courseName: { $regex: new RegExp(`^${detectedCourse.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') }
-  });
-  batchSequence = courseBatchCount + 1;
+  // Calculate next sequential batch number for this course: [Course Name] Internship Batch [Sequential Number]
+  const { batchSequence, batchName: nextCourseBatchName } = await getNextBatchSequenceForCourse(detectedCourse);
 
-  // Auto-generate batch name
-  const detectedBatchName = existingBatch
-    ? existingBatch.batchName
-    : `${detectedCourse} Internship Batch ${batchSequence}`;
+  let existingBatchStudentCount = 0;
+  if (existingBatch) {
+    existingBatchStudentCount = await InternshipStudent.countDocuments({ batchId: existingBatch._id });
+  }
+  const hasStandardBatchName = existingBatch?.batchName && /\bInternship Batch\s+\d+\s*$/i.test(existingBatch.batchName);
+  const existingBatchNameSafe =
+    existingBatch?.batchName &&
+    !isDateLikeValue(existingBatch.batchName) &&
+    (existingBatchStudentCount > 0 || hasStandardBatchName)
+      ? existingBatch.batchName
+      : '';
+  const detectedBatchName = existingBatchNameSafe || nextCourseBatchName;
 
   const cleanCourseCode = detectedCourse.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'INT';
   const detectedBatchCode = existingBatch
     ? existingBatch.batchCode
-    : `INT-${cleanCourseCode}-${Date.now().toString().slice(-4)}-B${batchSequence}`;
+    : `INT-${cleanCourseCode}-${String(batchSequence).padStart(3, '0')}`;
 
   // Pre-fetch all existing users with emails in this sheet to detect duplicates
   const candidateEmails = dataRows
@@ -381,10 +632,15 @@ async function previewGoogleSheet(googleSheetUrl) {
 
   const existingUsers = await User.find({ email: { $in: candidateEmails } }).select('email name username').lean();
   const existingEmailMap = new Map(existingUsers.map(u => [u.email.toLowerCase(), u]));
+  const existingInternshipStudents = await InternshipStudent.find({ email: { $in: candidateEmails } })
+    .select('_id email courseName batchCode batchName batchId college fee paidAmount pendingAmount paymentStatus')
+    .populate('batchId', 'batchName batchCode courseName')
+    .lean();
+  const existingIntMap = new Map(existingInternshipStudents.map(s => [s.email.toLowerCase(), s]));
 
   // Get current student count for this course across system to calculate sequential numbers
   const currentTotalForCourse = await InternshipStudent.countDocuments({
-    courseName: { $regex: new RegExp(`^${detectedCourse.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')}$`, 'i') }
+    courseName: { $regex: new RegExp(`^${escapeRegex(detectedCourse)}$`, 'i') }
   });
 
   let sequentialCounter = currentTotalForCourse + 1;
@@ -402,42 +658,79 @@ async function previewGoogleSheet(googleSheetUrl) {
     const rawName = colMap.nameIdx !== -1 ? (r[colMap.nameIdx] || '').trim() : '';
     const rawEmail = colMap.emailIdx !== -1 ? (r[colMap.emailIdx] || '').trim() : '';
     const rawPhone = colMap.phoneIdx !== -1 ? (r[colMap.phoneIdx] || '').trim() : '';
-    const rowCourse = colMap.courseIdx !== -1 && r[colMap.courseIdx] ? r[colMap.courseIdx].trim() : detectedCourse;
-    const rawCollege = colMap.collegeIdx !== -1 ? (r[colMap.collegeIdx] || '').trim() : '';
-    const rawDept = colMap.deptIdx !== -1 ? (r[colMap.deptIdx] || '').trim() : '';
-
-    // Payments
-    let fee = colMap.feeIdx !== -1 ? parseCurrency(r[colMap.feeIdx]) : 1200; // default 1200 from STACK QUEUE 15-day fee structure
-    let paid = colMap.paidIdx !== -1 ? parseCurrency(r[colMap.paidIdx]) : 0;
-    let pending = colMap.pendingIdx !== -1 ? parseCurrency(r[colMap.pendingIdx]) : Math.max(0, fee - paid);
-
-    if (fee === 0 && paid > 0) {
-      fee = paid;
-      pending = 0;
-    }
-
-    let paymentStatus = 'Unpaid';
-    if (fee > 0 && paid >= fee) {
-      paymentStatus = 'Fully Paid';
-      fullyPaidCount++;
-    } else if (paid > 0 && paid < fee) {
-      paymentStatus = 'Partially Paid';
-      partiallyPaidCount++;
-    } else {
-      paymentStatus = 'Unpaid';
-      unpaidCount++;
-    }
-
-    totalExpectedFees += fee;
-    totalCollectedFees += paid;
-    totalPendingFees += pending;
-
     const emailLower = rawEmail.toLowerCase();
     const isExisting = existingEmailMap.has(emailLower);
     const existingUserData = isExisting ? existingEmailMap.get(emailLower) : null;
+    const existingIntData = existingIntMap.get(emailLower) || null;
 
-    // Generated Username preview
-    const previewUsername = existingUserData?.username || formatUsername(rawName, rowCourse, sequentialCounter);
+    const rawCourseCell = colMap.courseIdx !== -1 && r[colMap.courseIdx] ? r[colMap.courseIdx].trim() : '';
+    const rowCourse = overrideClean || ((rawCourseCell && !isDateLikeValue(rawCourseCell)) ? rawCourseCell : detectedCourse);
+    const rawCollege = colMap.collegeIdx !== -1 ? (r[colMap.collegeIdx] || '').trim() : '';
+    const rawDept = colMap.deptIdx !== -1 ? (r[colMap.deptIdx] || '').trim() : '';
+    const rawAcademicYear = colMap.academicYearIdx !== -1 ? (r[colMap.academicYearIdx] || '').trim() : '';
+    const rawAcademicDegree = colMap.academicDegreeIdx !== -1 ? (r[colMap.academicDegreeIdx] || '').trim() : '';
+    const rawPhoto = colMap.photoIdx !== -1 ? (r[colMap.photoIdx] || '').trim() : '';
+    const rawRegNo = colMap.registerNumberIdx !== -1 ? (r[colMap.registerNumberIdx] || '').trim() : '';
+    const rawDomain = colMap.internshipDomainIdx !== -1 ? (r[colMap.internshipDomainIdx] || '').trim() : detectedInternshipDomain;
+    const rawTimings = colMap.preferredTimingsIdx !== -1 ? (r[colMap.preferredTimingsIdx] || '').trim() : '';
+    const rawMode = colMap.internshipModeIdx !== -1 ? (r[colMap.internshipModeIdx] || '').trim() : '';
+    const rawPaymentScreenshot = colMap.paymentScreenshotIdx !== -1 ? (r[colMap.paymentScreenshotIdx] || '').trim() : '';
+    const rawTimestamp = colMap.timestampIdx !== -1 ? (r[colMap.timestampIdx] || '').trim() : '';
+    const rawCommencement = colMap.commencementDateIdx !== -1
+      ? (r[colMap.commencementDateIdx] || '').trim()
+      : (colMap.durationIdx !== -1 ? (r[colMap.durationIdx] || '').trim() : '');
+    const parsedCommencement = parseCommencementDateRange(rawCommencement);
+
+    const dbCourseSafe = existingIntData?.courseName && !isDateLikeValue(existingIntData.courseName) ? existingIntData.courseName : '';
+    const dbBatchSafe =
+      (existingIntData?.batchId?.batchName && !isDateLikeValue(existingIntData.batchId.batchName) ? existingIntData.batchId.batchName : '') ||
+      (existingIntData?.batchName && !isDateLikeValue(existingIntData.batchName) ? existingIntData.batchName : '');
+    const resolvedCourse = dbCourseSafe || rowCourse;
+    const resolvedBatch = dbBatchSafe || detectedBatchName;
+    const resolvedCollege = existingIntData?.college || rawCollege;
+
+    // Payments — newly imported students default to Paid (Fully Paid); existing DB records preserve manual status
+    let fee = colMap.feeIdx !== -1 ? parseCurrency(r[colMap.feeIdx]) : 1200;
+    let paid = colMap.paidIdx !== -1 ? parseCurrency(r[colMap.paidIdx]) : fee;
+    const rawSheetStatus = colMap.statusIdx !== -1 ? (r[colMap.statusIdx] || '').trim() : '';
+
+    if (fee === 0 && paid > 0) {
+      fee = paid;
+    }
+
+    let sheetPaymentStatus = 'Fully Paid';
+    if (/^(unpaid|pending|not paid)$/i.test(rawSheetStatus)) {
+      sheetPaymentStatus = 'Unpaid';
+      paid = 0;
+    } else if (/^(partially paid|partial)$/i.test(rawSheetStatus)) {
+      sheetPaymentStatus = 'Partially Paid';
+    } else if (colMap.paidIdx !== -1 && paid === 0 && fee > 0) {
+      sheetPaymentStatus = 'Unpaid';
+    } else if (colMap.paidIdx !== -1 && paid > 0 && paid < fee) {
+      sheetPaymentStatus = 'Partially Paid';
+    } else {
+      sheetPaymentStatus = 'Fully Paid';
+      paid = fee;
+    }
+
+    const effectiveFee = existingIntData?.fee !== undefined ? existingIntData.fee : fee;
+    const effectivePaid = existingIntData?.paidAmount !== undefined ? existingIntData.paidAmount : paid;
+    const effectivePending = existingIntData?.pendingAmount !== undefined ? existingIntData.pendingAmount : Math.max(0, effectiveFee - effectivePaid);
+    const effectivePaymentStatus = existingIntData?.paymentStatus || sheetPaymentStatus;
+
+    if (effectivePaymentStatus === 'Fully Paid') fullyPaidCount++;
+    else if (effectivePaymentStatus === 'Partially Paid') partiallyPaidCount++;
+    else unpaidCount++;
+
+    totalExpectedFees += effectiveFee;
+    totalCollectedFees += effectivePaid;
+    totalPendingFees += effectivePending;
+
+    const displayPaymentStatus =
+      effectivePaymentStatus === 'Fully Paid' ? 'Paid' : effectivePaymentStatus;
+
+    // Generated Username (kept internal for DB registration, never shown in preview/PDF)
+    const previewUsername = existingUserData?.username || formatUsername(rawName, resolvedCourse, sequentialCounter);
     if (!isExisting) {
       sequentialCounter++;
     }
@@ -447,19 +740,43 @@ async function previewGoogleSheet(googleSheetUrl) {
     if (!rawName) errors.push('Missing Student Name');
     if (!rawEmail) errors.push('Missing Email Address');
     else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) errors.push('Invalid Email Format');
+    if (!resolvedCourse || resolvedCourse === 'Not Assigned' || isDateLikeValue(resolvedCourse)) {
+      errors.push('Invalid or Missing Course Name');
+    }
+    if (!resolvedCollege) {
+      errors.push('Missing College Name');
+    }
 
     studentsPreview.push({
-      rowIndex: idx + 2, // 1-based, accounts for header row
+      rowIndex: idx + 2,
+      studentId: existingIntData?._id ? String(existingIntData._id) : null,
       studentName: rawName || 'Unknown Student',
       email: rawEmail,
       phone: rawPhone,
-      courseName: rowCourse,
-      college: rawCollege,
-      department: rawDept,
-      fee,
-      paidAmount: paid,
-      pendingAmount: pending,
-      paymentStatus,
+      mobileNumber: rawPhone,
+      courseName: resolvedCourse,
+      batchName: resolvedBatch,
+      batchId: existingIntData?.batchId?._id ? String(existingIntData.batchId._id) : (existingBatch?._id ? String(existingBatch._id) : null),
+      duration: parsedCommencement.displayRange || detectedDuration,
+      internshipStartDate: parsedCommencement.startDate || detectedStartDate,
+      internshipEndDate: parsedCommencement.endDate || detectedEndDate,
+      college: resolvedCollege,
+      collegeName: resolvedCollege,
+      department: rawDept || rawAcademicDegree,
+      academicYear: rawAcademicYear,
+      academicDegree: rawAcademicDegree,
+      registerNumber: rawRegNo,
+      photo: rawPhoto,
+      internshipDomain: rawDomain,
+      preferredTimings: rawTimings,
+      internshipMode: rawMode,
+      paymentScreenshot: rawPaymentScreenshot,
+      sheetTimestamp: rawTimestamp,
+      fee: effectiveFee,
+      paidAmount: effectivePaid,
+      pendingAmount: effectivePending,
+      paymentStatus: effectivePaymentStatus,
+      displayPaymentStatus,
       paymentMode: colMap.refIdx !== -1 && r[colMap.refIdx] ? 'Online Ref' : 'Standard',
       transactionRef: colMap.refIdx !== -1 ? (r[colMap.refIdx] || '').trim() : '',
       paymentDate: colMap.dateIdx !== -1 ? (r[colMap.dateIdx] || '').trim() : '',
@@ -470,6 +787,10 @@ async function previewGoogleSheet(googleSheetUrl) {
     });
   });
 
+  const validStudentsCount = studentsPreview.filter(s => s.isValid).length;
+  const invalidStudentsCount = studentsPreview.filter(s => !s.isValid).length;
+  const existingStudentsCount = studentsPreview.filter(s => s.isExistingUser).length;
+
   return {
     success: true,
     sheetId,
@@ -477,21 +798,44 @@ async function previewGoogleSheet(googleSheetUrl) {
     googleSheetUrl,
     detectedBatchName,
     detectedBatchCode,
+    batchSequence,
     detectedCourse,
+    detectedCollegeName,
+    detectedInternshipDomain,
+    detectedDuration,
+    detectedStartDate,
+    detectedEndDate,
     isExistingBatch: !!existingBatch,
     existingBatchId: existingBatch?._id || null,
     totalRows: dataRows.length,
-    validStudentsCount: studentsPreview.filter(s => s.isValid).length,
-    invalidStudentsCount: studentsPreview.filter(s => !s.isValid).length,
-    existingStudentsCount: studentsPreview.filter(s => s.isExistingUser).length,
+    validCount: validStudentsCount,
+    validStudentsCount,
+    invalidStudentsCount,
+    duplicateCount: existingStudentsCount,
+    existingStudentsCount,
+    missingCount: invalidStudentsCount,
     newStudentsCount: studentsPreview.filter(s => s.isValid && !s.isExistingUser).length,
     headers: headerRow,
+    columnMapping: {
+      studentName: colMap.nameIdx !== -1 ? headerRow[colMap.nameIdx] : 'Not Found',
+      email: colMap.emailIdx !== -1 ? headerRow[colMap.emailIdx] : 'Not Found',
+      collegeName: colMap.collegeIdx !== -1 ? headerRow[colMap.collegeIdx] : 'Not Found',
+      courseName: colMap.courseIdx !== -1 ? headerRow[colMap.courseIdx] : (overrideClean ? 'Manual Override' : 'Not Found'),
+      internshipDomain: colMap.internshipDomainIdx !== -1 ? headerRow[colMap.internshipDomainIdx] : 'Not Found',
+      commencementDate: colMap.commencementDateIdx !== -1 ? headerRow[colMap.commencementDateIdx] : 'Not Found',
+      academicYear: colMap.academicYearIdx !== -1 ? headerRow[colMap.academicYearIdx] : 'Not Found',
+      academicDegree: colMap.academicDegreeIdx !== -1 ? headerRow[colMap.academicDegreeIdx] : 'Not Found',
+      registerNumber: colMap.registerNumberIdx !== -1 ? headerRow[colMap.registerNumberIdx] : 'Not Found',
+      mobileNumber: colMap.phoneIdx !== -1 ? headerRow[colMap.phoneIdx] : 'Not Found'
+    },
     mappedColumns: {
       name: colMap.nameIdx !== -1 ? headerRow[colMap.nameIdx] : 'Not Found',
       email: colMap.emailIdx !== -1 ? headerRow[colMap.emailIdx] : 'Not Found',
       phone: colMap.phoneIdx !== -1 ? headerRow[colMap.phoneIdx] : 'Not Found',
-      course: colMap.courseIdx !== -1 ? headerRow[colMap.courseIdx] : 'Not Found (Using dominant)',
+      course: colMap.courseIdx !== -1 ? headerRow[colMap.courseIdx] : 'Not Found',
       college: colMap.collegeIdx !== -1 ? headerRow[colMap.collegeIdx] : 'Not Found',
+      internshipDomain: colMap.internshipDomainIdx !== -1 ? headerRow[colMap.internshipDomainIdx] : 'Not Found',
+      commencementDate: colMap.commencementDateIdx !== -1 ? headerRow[colMap.commencementDateIdx] : 'Not Found',
       fee: colMap.feeIdx !== -1 ? headerRow[colMap.feeIdx] : 'Auto Standard',
       paid: colMap.paidIdx !== -1 ? headerRow[colMap.paidIdx] : 'Not Found',
       pending: colMap.pendingIdx !== -1 ? headerRow[colMap.pendingIdx] : 'Calculated'
@@ -513,5 +857,9 @@ module.exports = {
   fetchSheetCsv,
   previewGoogleSheet,
   formatUsername,
-  generateSecureTemporaryPassword
+  generateSecureTemporaryPassword,
+  getNextBatchSequenceForCourse,
+  withCourseBatchLock,
+  isDateLikeValue,
+  escapeRegex
 };

@@ -4,6 +4,7 @@ const multer = require('multer');
 const { protect } = require('../middleware/auth');
 const { authorize } = require('../middleware/rbac');
 const internshipController = require('../controllers/internshipController');
+const sheetTrackingController = require('../controllers/sheetTrackingController');
 
 // Memory storage for PDF uploads (serverless compatible)
 const upload = multer({
@@ -43,6 +44,17 @@ router.post('/batches/:batchId/days/:dayNumber/regenerate-questions', adminOnly,
 
 // Payment Analytics (Bar Charts)
 router.get('/analytics/payments', adminOnly, internshipController.getPaymentAnalytics);
+router.post('/report-pdf', adminOnly, internshipController.exportInternshipReportPdf);
+
+// Google Sheet Tracking Sessions & Consolidated PDF Reports
+router.get('/tracking/status', adminOnly, sheetTrackingController.getTrackingStatus);
+router.post('/tracking/start', adminOnly, sheetTrackingController.startTracking);
+router.post('/tracking/end', adminOnly, sheetTrackingController.endTracking);
+router.post('/tracking/retry-pdf/:sessionId', adminOnly, sheetTrackingController.retrySessionPdf);
+router.get('/tracking/sessions', adminOnly, sheetTrackingController.listTrackingSessions);
+router.get('/tracking/sessions/:sessionId', adminOnly, sheetTrackingController.getTrackingSessionDetails);
+router.get('/tracking/sessions/:sessionId/pdf', adminOnly, sheetTrackingController.downloadSessionPdf);
+router.get('/tracking/analytics', adminOnly, sheetTrackingController.getTrackingAnalytics);
 
 // ==================== STUDENT ROUTES ====================
 router.get('/student/dashboard', studentOnly, internshipController.getStudentInternshipDashboard);

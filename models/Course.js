@@ -153,6 +153,10 @@ const courseSchema = new mongoose.Schema({
     type: Number,
     default: 1
   },
+  syllabusVersion: {
+    type: Number,
+    default: 1
+  },
   syllabusUploadedAt: {
     type: Date,
     default: null
@@ -176,7 +180,29 @@ const courseSchema = new mongoose.Schema({
     mock: { type: Number, default: 0 },
     module: { type: Number, default: 0 },
     published: { type: Number, default: 0 },
-    pendingReview: { type: Number, default: 0 }
+    pendingReview: { type: Number, default: 0 },
+    duplicateRejected: { type: Number, default: 0 }
+  },
+  courseProfile: {
+    subjectCategory: { type: String, default: '' },
+    technologies: [{ type: String }],
+    programmingLanguage: { type: String, default: null },
+    learningObjectives: [{ type: String }],
+    learningType: { type: String, default: 'HYBRID' },
+    practicalRequirements: [{ type: String }],
+    supportedQuestionTypes: [{ type: String }],
+    requiredWorkspace: { type: String, default: '' },
+    evaluationMethod: { type: String, default: 'conceptual' },
+    classificationConfidence: { type: Number, default: 0 },
+    classificationStatus: {
+      type: String,
+      enum: ['unclassified', 'classified', 'needs_review'],
+      default: 'unclassified'
+    },
+    classificationReason: { type: String, default: '' },
+    workspaceSupported: { type: Boolean, default: true },
+    unsupportedWorkspaceReason: { type: String, default: '' },
+    identifiedAt: { type: Date, default: null }
   }
 }, { timestamps: true });
 

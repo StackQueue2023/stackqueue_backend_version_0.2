@@ -29,6 +29,10 @@ const syllabusGenerationJobSchema = new mongoose.Schema({
     type: Number,
     default: 12
   },
+  syllabusVersion: {
+    type: Number,
+    default: 1
+  },
   parsedModules: [{
     order: { type: Number, default: 1 },
     title: { type: String, default: '' },
@@ -98,6 +102,19 @@ const syllabusGenerationJobSchema = new mongoose.Schema({
   retryCount: {
     type: Number,
     default: 0
+  },
+  isLocked: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  lockedAt: {
+    type: Date,
+    default: null
+  },
+  workerId: {
+    type: String,
+    default: null
   },
   recoveryStatus: {
     type: String,

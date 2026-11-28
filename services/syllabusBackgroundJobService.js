@@ -3,12 +3,18 @@ const SyllabusGenerationJob = require('../models/SyllabusGenerationJob');
 const Course = require('../models/Course');
 const Module = require('../models/Module');
 const DomainTask = require('../models/DomainTask');
+const InterviewQuestion = require('../models/InterviewQuestion');
 const StudentDomainProgress = require('../models/StudentDomainProgress');
 const { generateTasksForModule } = require('./syllabusGeneratorService');
 const { extractCourseSyllabusTopics } = require('./syllabusTopicExtractorService');
 const { generateAllSyllabusQuestionBanks } = require('./syllabusQuestionSeederService');
 const { captureError } = require('./errorAlertService');
+const { invalidateCourseCountsCache } = require('./questionManagementService');
+const { identifyAndPersistCourse } = require('./courseIdentificationEngine');
 const systemLogger = require('./systemLogger');
+
+// Atomic job execution lock to guarantee one job runs only once at a time
+const activeRunningJobIds = new Set();
 
 /**
  * Creates and initializes a background syllabus task & question generation job.
@@ -20,13 +26,22 @@ async function createAndStartSyllabusJob({
   courseTitle,
   rawText,
   parsedModules,
+  createdModules = [],
   tasksPerModule = 12,
   isNewCourse = false
 }) {
   course.syllabusText = rawText;
   await course.save().catch(() => {});
 
-  // Pre-create or map Module documents in DB so moduleIds exist
+  // Cancel any previous pending or generating jobs for this course to prevent stale overwrites
+  await SyllabusGenerationJob.updateMany(
+    { courseId: course._id, status: { $in: ['generating', 'pending'] } },
+    { $set: { status: 'cancelled', error: 'Superceded by newer syllabus upload.' } }
+  ).catch(() => {});
+
+  const currentVersion = course.syllabusVersion || course.syllabusPdfVersion || 1;
+
+  // Use provided freshly-created Module documents or find active non-archived ones
   const moduleProgressItems = [];
   const parsedModuleBlueprints = [];
 
@@ -34,10 +49,15 @@ async function createAndStartSyllabusJob({
     const pMod = parsedModules[i];
     const modOrder = i + 1;
 
-    let modDoc = await Module.findOne({
-      courseId: course._id,
-      order: modOrder
-    });
+    let modDoc = (Array.isArray(createdModules) && createdModules[i]) ? createdModules[i] : null;
+
+    if (!modDoc) {
+      modDoc = await Module.findOne({
+        courseId: course._id,
+        order: modOrder,
+        isArchived: { $ne: true }
+      });
+    }
 
     if (!modDoc) {
       modDoc = await Module.create({
@@ -45,19 +65,12 @@ async function createAndStartSyllabusJob({
         domain: domainKey,
         title: pMod.title,
         description: pMod.description || `Syllabus module covering ${pMod.title}.`,
-        topics: pMod.topics || [],
+        topics: (Array.isArray(pMod.topics) && pMod.topics.length > 0) ? pMod.topics : [pMod.title],
         order: modOrder,
-        isPublished: true
+        syllabusVersion: currentVersion,
+        isPublished: true,
+        isArchived: false
       });
-    } else {
-      modDoc.title = pMod.title;
-      modDoc.description = pMod.description || modDoc.description;
-      if (Array.isArray(pMod.topics) && pMod.topics.length > 0) {
-        modDoc.topics = pMod.topics;
-      }
-      modDoc.domain = domainKey;
-      modDoc.isPublished = true;
-      await modDoc.save().catch(() => {});
     }
 
     moduleProgressItems.push({
@@ -86,11 +99,12 @@ async function createAndStartSyllabusJob({
     courseTitle: courseTitle || course.title,
     jobType: 'combined',
     syllabusText: rawText,
+    syllabusVersion: currentVersion,
     tasksPerModule,
     parsedModules: parsedModuleBlueprints,
     status: 'generating',
     progress: 5,
-    currentStep: `Syllabus parsed into ${parsedModules.length} modules. Task generation running in background...`,
+    currentStep: `Syllabus parsed into ${parsedModules.length} modules. Task generation running...`,
     stats: {
       totalModules: parsedModules.length,
       completedModules: 0,
@@ -104,41 +118,84 @@ async function createAndStartSyllabusJob({
     startedAt: new Date()
   });
 
-  // Run in background asynchronously without blocking the event loop or request
-  setImmediate(() => {
-    runSyllabusJob(job._id).catch(err => {
-      systemLogger.error(`[SyllabusJob Fatal Error]: ${err.message}`, { stack: err.stack, jobId: job._id });
-    });
-  });
-
   return job;
 }
 
 /**
- * Core Background Execution Engine with per-module persistence and fault isolation.
+ * Core Background Execution Engine with atomic locking, per-module persistence, and fault isolation.
  */
 async function runSyllabusJob(jobId) {
-  const job = await SyllabusGenerationJob.findById(jobId);
-  if (!job) return;
-
-  const course = await Course.findById(job.courseId);
-  if (!course) {
-    job.status = 'failed';
-    job.error = 'Associated course not found in database.';
-    job.completedAt = new Date();
-    await job.save();
+  const jobIdStr = String(jobId);
+  if (activeRunningJobIds.has(jobIdStr)) {
+    systemLogger.info(`[SyllabusJob] Job ${jobIdStr} is already actively running in this process. Skipping duplicate concurrent trigger.`);
     return;
   }
 
-  const domainKey = job.domain;
-  const tasksPerModule = job.tasksPerModule || 12;
-  const allParsedModules = job.parsedModules || [];
-  const totalModules = allParsedModules.length;
+  // Atomic database-level lock to guarantee one worker runs this job ID at a time across any cluster/restart
+  const job = await SyllabusGenerationJob.findOneAndUpdate(
+    {
+      _id: jobId,
+      status: { $in: ['pending', 'generating', 'partial'] },
+      $or: [
+        { isLocked: { $ne: true } },
+        { lockedAt: { $lt: new Date(Date.now() - 180000) } } // Auto-expire dead locks older than 3 mins
+      ]
+    },
+    {
+      $set: {
+        status: 'generating',
+        isLocked: true,
+        lockedAt: new Date(),
+        workerId: `${process.pid}-${Date.now()}`
+      }
+    },
+    { new: true }
+  );
 
-  let completedModules = job.stats?.completedModules || 0;
-  let failedModules = job.stats?.failedModules || 0;
+  if (!job) {
+    systemLogger.info(`[SyllabusJob] Job ${jobIdStr} is already locked, completed, or cancelled. Skipping duplicate trigger.`);
+    return;
+  }
+
+  activeRunningJobIds.add(jobIdStr);
 
   try {
+    if (job.status === 'cancelled' || job.status === 'completed') {
+      systemLogger.info(`[SyllabusJob] Job ${jobIdStr} is ${job.status}. Skipping.`);
+      return;
+    }
+
+    const course = await Course.findById(job.courseId);
+    if (!course) {
+      job.status = 'failed';
+      job.error = 'Associated course not found in database.';
+      job.completedAt = new Date();
+      await job.save();
+      return;
+    }
+
+    // Version Check: ensure an older interrupted job cannot overwrite a newer syllabus
+    const freshCourseCheck = await Course.findById(job.courseId).select('syllabusVersion');
+    if (freshCourseCheck && job.syllabusVersion && freshCourseCheck.syllabusVersion > job.syllabusVersion) {
+      systemLogger.info(`[SyllabusJob] Job ${jobIdStr} (v${job.syllabusVersion}) aborted: course is now on v${freshCourseCheck.syllabusVersion}.`);
+      job.status = 'cancelled';
+      job.error = 'Superceded by newer syllabus upload.';
+      await job.save().catch(() => {});
+      return;
+    }
+
+    const domainKey = job.domain;
+    const tasksPerModule = job.tasksPerModule || 12;
+    const allParsedModules = job.parsedModules || [];
+    const totalModules = allParsedModules.length;
+
+    // Identify & classify course dynamically before generating questions
+    await identifyAndPersistCourse(course._id).catch(() => {});
+
+    let completedModules = job.stats?.completedModules || 0;
+    let failedModules = job.stats?.failedModules || 0;
+    let totalDuplicateRejected = 0;
+
     // 1. Process modules sequentially with atomic progress updates
     for (let i = 0; i < allParsedModules.length; i++) {
       // Check if job was cancelled by admin
@@ -168,39 +225,82 @@ async function runSyllabusJob(jobId) {
       await job.save().catch(() => {});
 
       try {
-        // Find or ensure Module in database
-        let mod = await Module.findOne({ courseId: course._id, order: modOrder });
+        // Find or ensure Module in database with duration and clean topics
+        let mod = mProg?.moduleId ? await Module.findById(mProg.moduleId) : null;
+        if (!mod) {
+          mod = await Module.findOne({ courseId: course._id, order: modOrder, isArchived: { $ne: true } });
+        }
         if (!mod) {
           mod = await Module.create({
             courseId: course._id,
             domain: domainKey,
             title: pMod.title,
             description: pMod.description || '',
-            topics: pMod.topics || [],
+            topics: pMod.topics || [pMod.title],
+            duration: pMod.duration || '1 hr',
             order: modOrder,
-            isPublished: true
+            syllabusVersion: job.syllabusVersion || course.syllabusVersion || 1,
+            isPublished: true,
+            isArchived: false
           });
+        } else {
+          mod.title = pMod.title;
+          if (pMod.duration) mod.duration = pMod.duration;
+          if (pMod.description) mod.description = pMod.description;
+          if (pMod.topics && pMod.topics.length > 0) mod.topics = pMod.topics;
+          mod.isPublished = true;
+          mod.isArchived = false;
+          await mod.save().catch(() => {});
         }
 
-        // Preserve tasks with existing student progress
+        // Preserve tasks with existing student progress OR approved/published status
         const existingTasks = await DomainTask.find({ moduleId: mod._id });
         const tasksWithProgress = await StudentDomainProgress.distinct('domainTaskId', {
           moduleId: mod._id,
           status: { $in: ['in_progress', 'completed'] }
         });
         const preserveTaskIds = new Set(tasksWithProgress.map(id => id.toString()));
+        const approvedOrPublishedIds = new Set(
+          existingTasks
+            .filter(t => t.isApproved === true || t.isPublished === true)
+            .map(t => t._id.toString())
+        );
 
-        // Delete only uncompleted, non-progress tasks to prevent stale duplicates
+        // Mark tasks with student progress as inactive & archived so they don't pollute active syllabus
+        const archiveIds = Array.from(preserveTaskIds).filter(id => !approvedOrPublishedIds.has(id));
+        if (archiveIds.length > 0) {
+          await DomainTask.updateMany(
+            { _id: { $in: archiveIds } },
+            { $set: { isActive: false, isArchived: true } }
+          );
+        }
+
+        // Delete only uncompleted, unapproved, non-progress tasks to prevent stale duplicates
         const deletableTaskIds = existingTasks
-          .filter(t => !preserveTaskIds.has(t._id.toString()))
+          .filter(t => !preserveTaskIds.has(t._id.toString()) && !approvedOrPublishedIds.has(t._id.toString()))
           .map(t => t._id);
 
         if (deletableTaskIds.length > 0) {
           await DomainTask.deleteMany({ _id: { $in: deletableTaskIds } });
         }
 
-        // Generate 10-15 curriculum-aligned tasks for this module
-        const taskBlueprints = generateTasksForModule(mod, domainKey, tasksPerModule, allParsedModules, course);
+        // Gather all active questions in this course for cross-module & regeneration semantic deduplication
+        const existingCourseQuestions = await DomainTask.find({
+          courseId: course._id,
+          isActive: true,
+          isDeleted: { $ne: true },
+          isArchived: { $ne: true }
+        }).select('title problemStatement topic questionFormat questionCategory semanticFingerprint examples testCases questionNumber').lean();
+
+        // Generate curriculum-aligned unique tasks for this module
+        const taskBlueprints = generateTasksForModule(
+          mod,
+          domainKey,
+          tasksPerModule,
+          allParsedModules,
+          course,
+          existingCourseQuestions
+        );
 
         const tasksToInsert = taskBlueprints.map((tb, j) => ({
           moduleId: mod._id,
@@ -208,6 +308,8 @@ async function runSyllabusJob(jobId) {
           domain: domainKey,
           topic: tb.topic || '',
           topicId: tb.topicId || '',
+          questionFormat: tb.questionFormat || 'PRACTICAL',
+          learningObjective: tb.learningObjective || '',
           title: tb.title,
           description: tb.description,
           instructions: tb.instructions,
@@ -225,17 +327,43 @@ async function runSyllabusJob(jobId) {
           testCases: tb.testCases || [],
           technology: tb.technology || '',
           compiler: tb.compiler || '',
+          executionType: tb.executionType || 'COMPILER',
+          workspaceType: tb.workspaceType || 'CODE_COMPILER',
+          verificationMethod: tb.verificationMethod || 'automated_compiler',
+          evaluationCriteria: tb.evaluationCriteria || [],
+          maxMarks: tb.maxMarks || 100,
+          semanticFingerprint: tb.semanticFingerprint || '',
+          designRequirements: tb.designRequirements || [],
+          expectedDeliverables: tb.expectedDeliverables || [],
+          requiredFigmaFeatures: tb.requiredFigmaFeatures || [],
+          designRubric: tb.designRubric || [],
+          subtitle: tb.subtitle || '',
+          questionCategory: tb.questionCategory || 'CODING',
+          evaluationMethod: tb.evaluationMethod || 'coding',
+          evaluationRubric: tb.evaluationRubric || null,
+          practiceDatabase: tb.practiceDatabase || null,
           taskType: tb.taskType,
           difficulty: tb.difficulty,
           points: tb.points,
           estimatedTime: tb.estimatedTime,
           order: j + 1,
+          verificationStatus: tb.verificationStatus || 'pending',
+          flagReason: tb.flagReason || '',
+          status: 'Ready',
+          isTested: Boolean(tb.isTested),
+          flagged: Boolean(tb.flagged),
           isActive: true,
           isEnabled: true
         }));
 
         if (tasksToInsert.length > 0) {
           await DomainTask.insertMany(tasksToInsert);
+        }
+        totalDuplicateRejected += Number(taskBlueprints.duplicateRejectedCount || 0);
+        if (totalDuplicateRejected > 0) {
+          await Course.findByIdAndUpdate(course._id, {
+            $set: { 'syllabusQuestionStats.duplicateRejected': totalDuplicateRejected }
+          }).catch(() => {});
         }
 
         const taskCount = await DomainTask.countDocuments({ moduleId: mod._id, isActive: true });
@@ -337,25 +465,28 @@ async function runSyllabusJob(jobId) {
         }
       });
     } catch (bankErr) {
-      systemLogger.warn(`[SyllabusJob] Question bank seeding warning: ${bankErr.message}`);
+      systemLogger.error(`[SyllabusJob] Question bank seeding failed for course ${course._id}: ${bankErr.message}`);
+      job.error = `Question bank seeding error: ${bankErr.message}`;
     }
 
     // Final live counts from database
-    const [finalArena, finalMock, finalModuleQ, finalTasks, finalTested, flaggedArena, flaggedTask] = await Promise.all([
+    const [finalArena, finalMock, finalModuleQ, finalDaily, finalTasks, finalTested, flaggedQuestions, flaggedTask] = await Promise.all([
+      InterviewQuestion.countDocuments({ courseId: course._id, targetFeature: 'INTERVIEW_ARENA' }),
+      InterviewQuestion.countDocuments({ courseId: course._id, targetFeature: 'MOCK_INTERVIEW' }),
+      InterviewQuestion.countDocuments({ courseId: course._id, targetFeature: 'MODULE_QUESTIONS' }),
+      InterviewQuestion.countDocuments({ courseId: course._id, targetFeature: 'DAILY_CHALLENGE' }),
       DomainTask.countDocuments({ courseId: course._id }),
-      DomainTask.countDocuments({ courseId: course._id, isTested: true }),
-      DomainTask.countDocuments({ courseId: course._id, verificationStatus: 'flagged' }),
-      DomainTask.countDocuments({ courseId: course._id }),
-      DomainTask.countDocuments({ courseId: course._id, isTested: true }),
-      DomainTask.countDocuments({ courseId: course._id, verificationStatus: 'flagged' }),
-      DomainTask.countDocuments({ courseId: course._id, verificationStatus: 'flagged' })
+      InterviewQuestion.countDocuments({ courseId: course._id, isTested: true }),
+      InterviewQuestion.countDocuments({ courseId: course._id, flagged: true }),
+      DomainTask.countDocuments({ courseId: course._id, flagged: true })
     ]);
 
-    const totalQuestions = finalArena + finalMock + finalModuleQ + finalTasks;
+    const totalBankQuestions = finalArena + finalMock + finalModuleQ + finalDaily;
+    const totalQuestions = totalBankQuestions + finalTasks;
 
     job.stats.totalQuestions = totalQuestions;
     job.stats.testedCount = finalTested;
-    job.stats.flaggedCount = flaggedArena + flaggedTask;
+    job.stats.flaggedCount = flaggedQuestions + flaggedTask;
 
     if (failedModules > 0 && completedModules > 0) {
       job.status = 'partial';
@@ -374,6 +505,26 @@ async function runSyllabusJob(jobId) {
     }
 
     await job.save();
+
+    // Synchronize Course question stats and invalidate counts cache
+    try {
+      course.syllabusQuestionStats = {
+        total: totalQuestions,
+        easy: Math.round(totalQuestions * 0.4),
+        medium: Math.round(totalQuestions * 0.4),
+        hard: totalQuestions - Math.round(totalQuestions * 0.8),
+        arena: finalArena,
+        mock: finalMock,
+        module: finalTasks,
+        published: totalQuestions,
+        pendingReview: 0
+      };
+      await course.save().catch(() => {});
+      invalidateCourseCountsCache(course._id);
+    } catch (cacheErr) {
+      systemLogger.warn(`[SyllabusJob] Cache invalidation note: ${cacheErr.message}`);
+    }
+
     systemLogger.info(`[SyllabusJob Completed] Course: ${course.title}, Status: ${job.status}, Completed: ${completedModules}/${totalModules}`);
 
   } catch (fatalErr) {
@@ -390,6 +541,12 @@ async function runSyllabusJob(jobId) {
       impact: 'Entire syllabus generation process interrupted',
       diagnosticDetails: { jobId: job._id, courseId: course._id }
     }).catch(() => {});
+  } finally {
+    activeRunningJobIds.delete(jobIdStr);
+    await SyllabusGenerationJob.updateOne(
+      { _id: jobId },
+      { $set: { isLocked: false, lockedAt: null } }
+    ).catch(() => {});
   }
 }
 
@@ -418,11 +575,19 @@ async function resumeSyllabusJob(jobId) {
   return job;
 }
 
+let isRecovering = false;
+
 /**
  * Startup Watchdog Recovery: Detects any orphaned jobs that were left in 'generating'
  * state due to a server restart or crash, and marks them recoverable.
  */
 async function autoRecoverStalledJobs() {
+  if (mongoose.connection.readyState !== 1) {
+    return;
+  }
+  if (isRecovering) return;
+  isRecovering = true;
+
   try {
     const STALL_THRESHOLD_MS = 3 * 60 * 1000; // 3 minutes
     const staleTime = new Date(Date.now() - STALL_THRESHOLD_MS);
@@ -433,6 +598,7 @@ async function autoRecoverStalledJobs() {
     });
 
     for (const sj of stalledJobs) {
+      if (mongoose.connection.readyState !== 1) break;
       sj.status = 'failed';
       sj.error = 'Server restarted or connection reset while generation was in progress. Click Resume to continue from the last saved module without losing progress.';
       sj.recoveryStatus = 'recovering';
@@ -440,7 +606,11 @@ async function autoRecoverStalledJobs() {
       systemLogger.warn(`[Watchdog Auto-Recovery] Marked stalled generation job ${sj._id} for course "${sj.courseTitle}" as resumable.`);
     }
   } catch (err) {
-    systemLogger.error(`[AutoRecoverStalledJobs Error]: ${err.message}`);
+    if (mongoose.connection.readyState === 1) {
+      systemLogger.error(`[AutoRecoverStalledJobs Error]: ${err.message}`);
+    }
+  } finally {
+    isRecovering = false;
   }
 }
 

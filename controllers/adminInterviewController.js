@@ -4,6 +4,7 @@ const InterviewSubmission = require('../models/InterviewSubmission');
 const Challenge = require('../models/Challenge');
 const DomainTask = require('../models/DomainTask');
 const QuestionRegistry = require('../models/QuestionRegistry');
+const Course = require('../models/Course');
 
 /**
  * @desc Get all interview questions for admin with test case counts
@@ -14,6 +15,14 @@ exports.getAllQuestions = async (req, res) => {
   try {
     const { level, category, difficulty, domain, targetFeature, verificationStatus, search } = req.query;
     const filter = {};
+
+    const activeCourses = await Course.find({ isActive: { $ne: false } }).select('_id').lean();
+    const validCourseIds = activeCourses.map(c => c._id);
+    if (validCourseIds.length === 0) {
+      return res.json({ success: true, count: 0, data: [] });
+    }
+    filter.courseId = { $in: validCourseIds };
+    filter.isActive = { $ne: false };
 
     if (level) filter.level = Number(level);
     if (category) filter.category = category;
@@ -382,6 +391,30 @@ exports.deleteTestCase = async (req, res) => {
  */
 exports.getStats = async (req, res) => {
   try {
+    const activeCourses = await Course.find({ isActive: { $ne: false } }).select('_id').lean();
+    const validCourseIds = activeCourses.map(c => c._id);
+
+    if (validCourseIds.length === 0) {
+      return res.json({
+        success: true,
+        data: {
+          totalQuestions: 0,
+          arenaCount: 0,
+          mockCount: 0,
+          moduleCount: 0,
+          testingPracticeCount: 0,
+          overallQuestions: 0,
+          totalTestCases: 0,
+          totalSubmissions: 0,
+          passRate: 0,
+          questionsByLevel: [],
+          submissionsByLang: [],
+          questionsByDomain: [],
+          questionsByFeature: []
+        }
+      });
+    }
+
     const [
       totalQuestions,
       arenaCount,
@@ -392,17 +425,18 @@ exports.getStats = async (req, res) => {
       totalSubmissions,
       passedSubmissions
     ] = await Promise.all([
-      InterviewQuestion.countDocuments(),
-      InterviewQuestion.countDocuments({ targetFeature: 'INTERVIEW_ARENA', isActive: true }),
-      InterviewQuestion.countDocuments({ targetFeature: 'MOCK_INTERVIEW', isActive: true }),
-      InterviewQuestion.countDocuments({ targetFeature: 'MODULE_QUESTIONS', isActive: true }),
-      DomainTask.countDocuments({ isActive: true }),
+      InterviewQuestion.countDocuments({ courseId: { $in: validCourseIds }, isActive: true }),
+      InterviewQuestion.countDocuments({ courseId: { $in: validCourseIds }, targetFeature: 'INTERVIEW_ARENA', isActive: true }),
+      InterviewQuestion.countDocuments({ courseId: { $in: validCourseIds }, targetFeature: 'MOCK_INTERVIEW', isActive: true }),
+      InterviewQuestion.countDocuments({ courseId: { $in: validCourseIds }, targetFeature: 'MODULE_QUESTIONS', isActive: true }),
+      DomainTask.countDocuments({ courseId: { $in: validCourseIds }, isActive: true }),
       InterviewTestCase.countDocuments(),
       InterviewSubmission.countDocuments(),
       InterviewSubmission.countDocuments({ status: 'Accepted' })
     ]);
 
     const questionsByLevel = await InterviewQuestion.aggregate([
+      { $match: { courseId: { $in: validCourseIds }, isActive: true } },
       {
         $group: {
           _id: '$level',
@@ -424,6 +458,7 @@ exports.getStats = async (req, res) => {
     ]);
 
     const questionsByDomainRaw = await InterviewQuestion.aggregate([
+      { $match: { courseId: { $in: validCourseIds }, isActive: true } },
       { $group: { _id: '$domain', count: { $sum: 1 } } }
     ]);
     const domainMapStats = new Map();
@@ -437,6 +472,7 @@ exports.getStats = async (req, res) => {
       .sort((a, b) => b.count - a.count);
 
     const questionsByFeature = await InterviewQuestion.aggregate([
+      { $match: { courseId: { $in: validCourseIds }, isActive: true } },
       { $group: { _id: '$targetFeature', count: { $sum: 1 } } }
     ]);
 

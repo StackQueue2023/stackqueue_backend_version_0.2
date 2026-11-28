@@ -27,6 +27,10 @@ const moduleSchema = new mongoose.Schema({
     type: Number,
     default: 1
   },
+  duration: {
+    type: String,
+    default: ''
+  },
   topics: [{
     type: String,
     trim: true
@@ -38,9 +42,27 @@ const moduleSchema = new mongoose.Schema({
   isPublished: {
     type: Boolean,
     default: true
+  },
+  isArchived: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  syllabusVersion: {
+    type: Number,
+    default: 1
+  },
+  technology: {
+    type: String,
+    default: ''
+  },
+  compiler: {
+    type: String,
+    default: ''
   }
 }, { timestamps: true });
 
 moduleSchema.index({ courseId: 1, order: 1 });
+moduleSchema.index({ courseId: 1, isArchived: 1, isPublished: 1 });
 
 module.exports = mongoose.model('Module', moduleSchema);

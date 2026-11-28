@@ -13,6 +13,14 @@ router.get(
   paymentController.getCommandCenterAnalytics
 );
 
+// ── Combined Course & Internship Outstanding Payments ──────────────────────
+router.get(
+  '/outstanding',
+  protect,
+  authorize('admin'),
+  paymentController.getCombinedOutstandingPayments
+);
+
 // ── Admin Fee Management Dashboard ─────────────────────────────────────────
 router.get(
   '/admin-fee-dashboard',

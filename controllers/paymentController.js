@@ -1328,6 +1328,150 @@ exports.getStudentFeeHistory = async (req, res) => {
 // 15. TRIGGER AUTOMATIC FEE REMINDERS (Requirement 3 on-demand trigger)
 // ═══════════════════════════════════════════════════════════════════════════
 // POST /api/payments/trigger-reminders
+exports.getCombinedOutstandingPayments = async (req, res) => {
+  try {
+    const InternshipStudent = require('../models/InternshipStudent');
+    const now = Date.now();
+
+    // 1. Course Outstanding Payments (strictly Course Management LMS students)
+    const studentProfiles = await StudentProfile.find({
+      studentType: 'LMS',
+      enrolledCourseId: { $ne: null },
+      collegeId: null
+    })
+      .populate('userId', 'name email username studentId isActive studentType')
+      .populate('enrolledCourseId', 'title domain category totalCourseFee')
+      .populate('batchId', 'name code')
+      .lean();
+
+    const eligibleProfiles = studentProfiles.filter(sp => {
+      const u = sp.userId;
+      if (!u || u.isActive === false) return false;
+      if (u.studentType === 'INTERNSHIP') return false;
+      return true;
+    });
+
+    const lmsUserIds = eligibleProfiles.map(p => p.userId._id);
+    const [feePlans, installments, transactions] = await Promise.all([
+      FeePlan.find({ studentId: { $in: lmsUserIds }, category: 'Courses' }).lean(),
+      MonthlyInstallment.find({ studentId: { $in: lmsUserIds }, category: 'Courses', status: { $ne: 'Paid' } })
+        .sort({ dueDate: 1 })
+        .lean(),
+      PaymentTransaction.find({ studentId: { $in: lmsUserIds }, category: 'Courses', status: 'Verified' }).lean()
+    ]);
+
+    const planByStudent = new Map();
+    feePlans.forEach(p => {
+      if (p.studentId) planByStudent.set(String(p.studentId), p);
+    });
+
+    const nextDueByStudent = new Map();
+    installments.forEach(inst => {
+      const sid = String(inst.studentId);
+      if (!nextDueByStudent.has(sid)) nextDueByStudent.set(sid, inst);
+    });
+
+    const paidByStudent = new Map();
+    transactions.forEach(t => {
+      const sid = String(t.studentId);
+      paidByStudent.set(sid, (paidByStudent.get(sid) || 0) + Number(t.amount || 0));
+    });
+
+    const courseOutstanding = [];
+    for (const sp of eligibleProfiles) {
+      const u = sp.userId;
+      const uid = String(u._id);
+      const course = sp.enrolledCourseId;
+      const plan = planByStudent.get(uid);
+      const monthlyFee = sp.monthlyFee || 2000;
+      const totalFee = Number(plan?.totalAgreedFee || course?.totalCourseFee || monthlyFee * 12);
+      const totalPaid = Number(paidByStudent.get(uid) || 0);
+      const pendingAmount = Math.max(0, totalFee - totalPaid);
+
+      if (pendingAmount <= 0) continue;
+
+      const nextInst = nextDueByStudent.get(uid);
+      const dueDateObj = nextInst?.dueDate ? new Date(nextInst.dueDate) : (sp.createdAt ? new Date(sp.createdAt) : new Date(now));
+      const daysPending = Math.max(0, Math.floor((now - dueDateObj.getTime()) / (1000 * 60 * 60 * 24)));
+
+      courseOutstanding.push({
+        id: uid,
+        studentName: u.name || 'Student',
+        studentId: sp.studentId || u.studentId || u.username || uid.slice(-8).toUpperCase(),
+        email: u.email || '',
+        courseName: course?.title || 'Course',
+        domain: course?.domain || course?.category || 'Technical',
+        batchName: sp.batchId?.name || 'Individual Assignment',
+        totalFee,
+        totalPaid,
+        pendingAmount,
+        dueDate: dueDateObj.toISOString().slice(0, 10),
+        daysPending,
+        paymentStatus: totalPaid > 0 ? 'Partially Paid' : 'Unpaid'
+      });
+    }
+
+    // 2. Internship Outstanding Payments (strictly Internship Management records)
+    const intStudents = await InternshipStudent.find({
+      paymentStatus: { $ne: 'Fully Paid' }
+    })
+      .populate('batchId', 'batchName batchCode courseName internshipDomain collegeName')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const internshipOutstanding = [];
+    for (const s of intStudents) {
+      const totalFee = Number(s.fee || 0);
+      const totalPaid = Number(s.paidAmount || 0);
+      const pendingAmount = Math.max(0, totalFee - totalPaid);
+
+      if (pendingAmount <= 0) continue;
+
+      const b = s.batchId && typeof s.batchId === 'object' ? s.batchId : null;
+      const regDate = new Date(s.createdAt || now);
+      const dueDateObj = new Date(regDate.getTime() + 3 * 24 * 60 * 60 * 1000);
+      const daysPending = Math.max(0, Math.floor((now - dueDateObj.getTime()) / (1000 * 60 * 60 * 24)));
+
+      internshipOutstanding.push({
+        id: String(s._id),
+        studentName: s.studentName,
+        studentId: s.username || String(s._id).slice(-8).toUpperCase(),
+        email: s.email || '',
+        collegeName: s.college || b?.collegeName || 'Not Available',
+        courseName: s.courseName || b?.courseName || 'Internship',
+        internshipDomain: s.internshipDomain || b?.internshipDomain || s.courseName || 'Internship',
+        batchName: s.batchName || b?.batchName || s.batchCode || 'Internship Batch',
+        totalFee,
+        totalPaid,
+        pendingAmount,
+        dueDate: dueDateObj.toISOString().slice(0, 10),
+        daysPending,
+        paymentStatus: totalPaid > 0 ? 'Partially Paid' : 'Unpaid'
+      });
+    }
+
+    const totalCourseOutstanding = courseOutstanding.reduce((sum, r) => sum + r.pendingAmount, 0);
+    const totalInternshipOutstanding = internshipOutstanding.reduce((sum, r) => sum + r.pendingAmount, 0);
+
+    return res.status(200).json({
+      success: true,
+      summary: {
+        totalCourseOutstanding,
+        totalInternshipOutstanding,
+        overallOutstandingAmount: totalCourseOutstanding + totalInternshipOutstanding,
+        totalStudentsWithOutstanding: courseOutstanding.length + internshipOutstanding.length,
+        courseCount: courseOutstanding.length,
+        internshipCount: internshipOutstanding.length
+      },
+      courseOutstanding,
+      internshipOutstanding
+    });
+  } catch (err) {
+    console.error('[Combined Outstanding Payments Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load outstanding payments: ' + err.message });
+  }
+};
+
 exports.triggerFeeReminders = async (req, res) => {
   try {
     const results = await checkAndSendFeeReminders();

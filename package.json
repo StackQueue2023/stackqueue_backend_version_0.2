@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "start:cluster": "node cluster.js",
     "start:daemon": "node daemon.js",
     "start:direct": "node server.js",
     "start:pm2": "pm2 start ecosystem.config.js",
@@ -18,15 +19,22 @@
     "@vercel/speed-insights": "^2.1.0",
     "archiver": "^7.0.1",
     "bcryptjs": "^2.4.3",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "express-rate-limit": "^8.7.5",
+    "ioredis": "^6.1.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.9.5",
     "morgan": "^1.10.0",
     "multer": "^2.4.0",
     "nodemailer": "^10.0.11",
     "pdf-parse": "^2.4.5",
-    "pdfkit": "^0.20.2"
+    "pdfkit": "^0.20.2",
+    "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "autocannon": "^9.0.0"
   }
 }

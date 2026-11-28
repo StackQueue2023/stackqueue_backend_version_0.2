@@ -2,7 +2,7 @@ const mongoose = require('mongoose');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const Course = require('../models/Course');
-const adminDomainController = require('../controllers/adminDomainController');
+const adminManagementController = require('../controllers/adminManagementController');
 const adminSyllabusController = require('../controllers/adminSyllabusController');
 const lmsController = require('../controllers/lmsController');
 const portalController = require('../controllers/portalController');
@@ -39,10 +39,10 @@ async function verifyAllApis() {
     errors++;
   }
 
-  // 2. Check adminDomainController.getAllDomainData
-  console.log('\n2. Testing adminDomainController.getAllDomainData...');
+  // 2. Check adminManagementController.getAllDomainData
+  console.log('\n2. Testing adminManagementController.getAllDomainData...');
   const res1 = createMockRes();
-  await adminDomainController.getAllDomainData({}, res1);
+  await adminManagementController.getAllDomainData({}, res1);
   const coursesData = res1.data?.data?.courses || [];
   const coursesCount = res1.data?.data?.counts?.courses;
   console.log(`Returned courses: ${coursesData.length}, counts.courses: ${coursesCount}`);

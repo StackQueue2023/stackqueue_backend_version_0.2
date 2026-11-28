@@ -1,12 +1,28 @@
+const mongoose = require('mongoose');
 const Session = require('../models/Session');
 const User = require('../models/User');
 const { sendLiveClassReminderEmail } = require('./emailService');
+
+let reminderInterval = null;
+let isProcessing = false;
 
 /**
  * Background Scheduler to check upcoming ONLINE sessions and automatically send 
  * email reminders 30 minutes before class start time.
  */
 const checkAndSendClassReminders = async () => {
+  // Guard: Database must be connected
+  if (mongoose.connection.readyState !== 1) {
+    return;
+  }
+
+  // Guard: Avoid overlapping executions
+  if (isProcessing) {
+    return;
+  }
+
+  isProcessing = true;
+
   try {
     const now = new Date();
     // 35-minute forward window
@@ -27,6 +43,8 @@ const checkAndSendClassReminders = async () => {
       .populate('batchId', 'name code');
 
     for (const session of sessions) {
+      if (mongoose.connection.readyState !== 1) break;
+
       // Mark reminderSent = true immediately to prevent duplicate sends
       session.reminderSent = true;
       await session.save();
@@ -74,23 +92,39 @@ const checkAndSendClassReminders = async () => {
       }
     }
   } catch (error) {
-    console.error('[ReminderScheduler] Error in checkAndSendClassReminders:', error);
-    const { captureError } = require('./errorAlertService');
-    captureError(error, {
-      service: 'Live Class Reminder Scheduler',
-      severity: 'HIGH',
-      impact: 'Automated 30-minute reminder email dispatch encountered a failure'
-    }).catch(() => {});
+    if (mongoose.connection.readyState === 1) {
+      console.error('[ReminderScheduler] Error in checkAndSendClassReminders:', error);
+      const { captureError } = require('./errorAlertService');
+      captureError(error, {
+        service: 'Live Class Reminder Scheduler',
+        severity: 'HIGH',
+        impact: 'Automated 30-minute reminder email dispatch encountered a failure'
+      }).catch(() => {});
+    }
+  } finally {
+    isProcessing = false;
   }
 };
 
-let reminderInterval = null;
-
 exports.initLiveClassReminderScheduler = () => {
   if (reminderInterval) return;
+  if (mongoose.connection.readyState !== 1) {
+    console.log('[ReminderScheduler] Skipped initialization: MongoDB is not connected.');
+    return;
+  }
+
   console.log('[ReminderScheduler] Initializing automated 30-minute live class email reminder scheduler...');
-  // Run check immediately on start
-  checkAndSendClassReminders();
-  // Check every 60 seconds
+  checkAndSendClassReminders().catch(() => {});
   reminderInterval = setInterval(checkAndSendClassReminders, 60 * 1000);
 };
+
+exports.stopLiveClassReminderScheduler = () => {
+  if (reminderInterval) {
+    clearInterval(reminderInterval);
+    reminderInterval = null;
+    isProcessing = false;
+    console.log('[ReminderScheduler] Stopped.');
+  }
+};
+
+exports.checkAndSendClassReminders = checkAndSendClassReminders;

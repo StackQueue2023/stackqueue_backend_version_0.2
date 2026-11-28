@@ -653,7 +653,16 @@ async function evaluateCode(arg1, arg2, arg3, arg4) {
     isSubmit = !!arg4;
   }
   code = code || '';
-  language = (language || 'javascript').toLowerCase().trim();
+  const rawLang = (language || 'javascript').toLowerCase().trim();
+  let normalizedLang = 'javascript';
+  if (rawLang.includes('python') || rawLang === 'py' || rawLang === 'python3') normalizedLang = 'python';
+  else if (rawLang.includes('java') && !rawLang.includes('javascript')) normalizedLang = 'java';
+  else if (rawLang.includes('cpp') || rawLang.includes('c++')) normalizedLang = 'cpp';
+  else if (rawLang === 'c' || rawLang.startsWith('c ') || rawLang.includes('gcc')) normalizedLang = 'c';
+  else if (rawLang.includes('sql') || rawLang.includes('sqlite') || rawLang.includes('mysql') || rawLang.includes('postgres')) normalizedLang = 'sql';
+  else if (rawLang.includes('javascript') || rawLang.includes('node') || rawLang.includes('js')) normalizedLang = 'javascript';
+  else normalizedLang = rawLang;
+  language = normalizedLang;
 
   // 1. Security Check
   const secCheck = checkSecurityTokens(language, code);

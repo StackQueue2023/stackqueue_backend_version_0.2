@@ -1,5 +1,25 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const cache = require('../services/cacheService');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'stackqueue_secret_jwt_key_2026_super_secure_it_platform';
+const AUTH_CACHE_TTL_SEC = 30;
+
+const invalidateUserAuthCache = async (userId) => {
+  if (!userId) return;
+  await cache.del(`auth:user:${userId.toString()}`);
+};
+
+const fetchActiveUserCached = async (userId) => {
+  const key = `auth:user:${userId.toString()}`;
+  return cache.getOrSet(key, AUTH_CACHE_TTL_SEC, async () => {
+    const user = await User.findById(userId)
+      .select('-password')
+      .lean();
+    if (!user || !user.isActive) return null;
+    return user;
+  });
+};
 
 const protect = async (req, res, next) => {
   let token;
@@ -12,8 +32,8 @@ const protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'stackqueue_secret_jwt_key_2026_super_secure_it_platform');
-    const user = await User.findById(decoded.id).select('-password');
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = await fetchActiveUserCached(decoded.id);
     if (!user || !user.isActive) {
       return res.status(401).json({ success: false, message: 'User not found or account is deactivated.' });
     }
@@ -21,7 +41,11 @@ const protect = async (req, res, next) => {
     // Verify course enrollment lifecycle if token is tied to a specific course enrollment
     if (decoded.enrollmentId) {
       const CollegeTrainingEnrollment = require('../models/CollegeTrainingEnrollment');
-      const enrollment = await CollegeTrainingEnrollment.findById(decoded.enrollmentId);
+      const enrollment = await cache.getOrSet(`auth:enr:${decoded.enrollmentId}`, 20, async () => {
+        return CollegeTrainingEnrollment.findById(decoded.enrollmentId)
+          .select('status accountStatus tokenVersion studentId courseId collegeId collegeTrainingBatchId')
+          .lean();
+      });
       if (!enrollment || enrollment.status === 'COMPLETED' || enrollment.accountStatus !== 'ACTIVE' || (decoded.tokenVersion && enrollment.tokenVersion !== decoded.tokenVersion)) {
         return res.status(401).json({
           success: false,
@@ -50,8 +74,8 @@ const optionalProtect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'stackqueue_secret_jwt_key_2026_super_secure_it_platform');
-    const user = await User.findById(decoded.id).select('-password');
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = await fetchActiveUserCached(decoded.id);
     if (user && user.isActive) {
       req.user = user;
     }
@@ -61,4 +85,4 @@ const optionalProtect = async (req, res, next) => {
   next();
 };
 
-module.exports = { protect, optionalProtect };
+module.exports = { protect, optionalProtect, invalidateUserAuthCache };

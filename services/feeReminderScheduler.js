@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const FeePlan = require('../models/FeePlan');
 const MonthlyInstallment = require('../models/MonthlyInstallment');
 const StudentProfile = require('../models/StudentProfile');
@@ -5,6 +6,10 @@ const User = require('../models/User');
 const Course = require('../models/Course');
 const Notification = require('../models/Notification');
 const { sendPaymentNotification } = require('./paymentNotificationService');
+
+let schedulerTimer = null;
+let initialDelayTimer = null;
+let isProcessing = false;
 
 /**
  * Fee Reminder & Monthly Billing Cycle Engine
@@ -18,6 +23,14 @@ const { sendPaymentNotification } = require('./paymentNotificationService');
  * 6. When paid -> reminders stop for that cycle and the next month's payment record is automatically generated.
  */
 async function checkAndSendFeeReminders() {
+  if (mongoose.connection.readyState !== 1) {
+    return { skipped: true, reason: 'MongoDB disconnected' };
+  }
+  if (isProcessing) {
+    return { skipped: true, reason: 'Previous check still processing' };
+  }
+  isProcessing = true;
+
   try {
     const now = new Date();
     const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -269,8 +282,12 @@ async function checkAndSendFeeReminders() {
 
     return results;
   } catch (error) {
-    console.error('Error in checkAndSendFeeReminders:', error);
+    if (mongoose.connection.readyState === 1) {
+      console.error('Error in checkAndSendFeeReminders:', error);
+    }
     throw error;
+  } finally {
+    isProcessing = false;
   }
 }
 
@@ -278,6 +295,7 @@ async function checkAndSendFeeReminders() {
  * Automatically generate the next month's installment record when current installment is paid
  */
 async function generateNextMonthInstallment(feePlanId, completedInstallmentNumber, completedDueDate) {
+  if (mongoose.connection.readyState !== 1) return null;
   try {
     const feePlan = await FeePlan.findById(feePlanId);
     if (!feePlan || feePlan.status !== 'Active') return null;
@@ -317,29 +335,54 @@ async function generateNextMonthInstallment(feePlanId, completedInstallmentNumbe
 
     return newInstallment;
   } catch (err) {
-    console.error('generateNextMonthInstallment error:', err);
+    if (mongoose.connection.readyState === 1) {
+      console.error('generateNextMonthInstallment error:', err);
+    }
     return null;
   }
 }
 
-let schedulerTimer = null;
-
 function initFeeReminderScheduler() {
+  if (schedulerTimer) return;
+  if (mongoose.connection.readyState !== 1) {
+    console.log('[Scheduler] Monthly Fee Reminder Engine skipped: MongoDB is not connected.');
+    return;
+  }
+
   // Run once shortly after startup
-  setTimeout(() => {
-    checkAndSendFeeReminders().catch(err => console.error('Initial fee reminder check error:', err));
+  initialDelayTimer = setTimeout(() => {
+    initialDelayTimer = null;
+    checkAndSendFeeReminders().catch(err => {
+      if (mongoose.connection.readyState === 1) console.error('Initial fee reminder check error:', err);
+    });
   }, 10000);
 
   // Run every 6 hours
   schedulerTimer = setInterval(() => {
-    checkAndSendFeeReminders().catch(err => console.error('Scheduled fee reminder check error:', err));
+    checkAndSendFeeReminders().catch(err => {
+      if (mongoose.connection.readyState === 1) console.error('Scheduled fee reminder check error:', err);
+    });
   }, 6 * 60 * 60 * 1000);
 
   console.log('[Scheduler] Monthly Fee Reminder Engine initialized (checking every 6 hours).');
 }
 
+function stopFeeReminderScheduler() {
+  if (initialDelayTimer) {
+    clearTimeout(initialDelayTimer);
+    initialDelayTimer = null;
+  }
+  if (schedulerTimer) {
+    clearInterval(schedulerTimer);
+    schedulerTimer = null;
+    isProcessing = false;
+    console.log('[Scheduler] Monthly Fee Reminder Engine stopped.');
+  }
+}
+
 module.exports = {
   checkAndSendFeeReminders,
   generateNextMonthInstallment,
-  initFeeReminderScheduler
+  initFeeReminderScheduler,
+  stopFeeReminderScheduler
 };

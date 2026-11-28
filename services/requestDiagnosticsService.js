@@ -49,7 +49,7 @@ function inferPageFromRequest(req) {
 
   // Fallback to API URL mapping
   const url = (req.originalUrl || req.url || '').split('?')[0];
-  if (url.includes('/admin/domain-management') || url.includes('/admin/syllabus')) return 'Admin Domain/Course Management';
+  if (url.includes('/admin/management') || url.includes('/admin/syllabus')) return 'Admin Course & Resource Management';
   if (url.includes('/admin/batches') || url.includes('/admin/colleges')) return 'Admin Batch & College Management';
   if (url.includes('/admin/lms')) return 'Admin LMS Management';
   if (url.includes('/admin/tutors')) return 'Admin Tutor Management';

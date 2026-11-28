@@ -5,11 +5,16 @@ const Internship = require('../models/Internship');
 const Project = require('../models/Project');
 const Module = require('../models/Module');
 const DomainTask = require('../models/DomainTask');
+const InterviewQuestion = require('../models/InterviewQuestion');
+const SyllabusGenerationJob = require('../models/SyllabusGenerationJob');
+const StudentProfile = require('../models/StudentProfile');
 const {
   extractTextFromPdf,
   splitTextIntoModules,
-  generateTasksForModule
+  generateTasksForModule,
+  isReadableSyllabusText
 } = require('../services/syllabusGeneratorService');
+const { detectTechnology } = require('../services/technologyDetectionEngine');
 const {
   DOMAIN_CATEGORIES,
   DEFAULT_DOMAIN_CATEGORY,
@@ -19,44 +24,19 @@ const {
   syncProjectToRequirement,
   removeProjectRequirement
 } = require('../services/projectSyncService');
+const { autoGenerateSyllabusModules } = require('../services/autoSyllabusService');
 
 // Helper to make slug
 function makeSlug(text) {
   return text.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
 
-const DEFAULT_INITIAL_DOMAINS = [
-  'Artificial Intelligence',
-  'Cloud Architecture',
-  'Cross-Platform Mobile',
-  'Data Architecture',
-  'Enterprise Software',
-  'Interview Preparation',
-  'Modern Web Engineering',
-  'Security Engineering'
-];
-
-async function ensureInitialDomains() {
-  const count = await Domain.countDocuments();
-  if (count === 0) {
-    const docs = DEFAULT_INITIAL_DOMAINS.map((name, index) => ({
-      name,
-      slug: makeSlug(name),
-      description: `Technical domain covering ${name} specializations.`,
-      displayOrder: index
-    }));
-    await Domain.insertMany(docs, { ordered: false }).catch(() => {});
-  }
-}
-
 // ─────────────────────────────────────────────────────────
-// 1. GET /api/admin/domain-management/all
+// 1. GET /api/admin/management/all
 // Returns all courses, internships, and projects in one call
 // ─────────────────────────────────────────────────────────
 exports.getAllDomainData = async (req, res) => {
   try {
-    await ensureInitialDomains();
-
     const [courses, internships, projects, categories, domains] = await Promise.all([
       Course.find().populate('domainId').sort({ createdAt: -1 }).lean(),
       Internship.find().populate('domainId').sort({ createdAt: -1 }).lean(),
@@ -148,180 +128,108 @@ exports.getCourses = async (req, res) => {
   }
 };
 
-// Helper: Auto-generate starter syllabus modules and tasks for student side
-async function autoGenerateSyllabusModules(courseOrInternship, type = 'course') {
-  try {
-    const courseId = type === 'course' ? courseOrInternship._id : null;
-    const domainSlug = (courseOrInternship.slug || courseOrInternship.domain || courseOrInternship.title).toLowerCase().replace(/[^a-z0-9]/g, '');
-
-    // Check if modules already exist for THIS specific course (or domain for internship)
-    const query = type === 'course' ? { courseId: courseOrInternship._id } : { domain: domainSlug };
-    const existing = await Module.find(query);
-
-    if (existing && existing.length > 0) return;
-
-    const moduleTemplates = [
-      {
-        order: 1,
-        title: `Module 1: ${courseOrInternship.title} Fundamentals & Core Syntax`,
-        description: `Introduction to environment setup, basic syntax, and foundational concepts for ${courseOrInternship.title}.`,
-        tasks: [
-          { order: 1, title: 'Environment Setup and Hello World Output', diff: 'Easy', pts: 10, input: 'World', output: 'Hello World!' },
-          { order: 2, title: 'Variable Definitions and Basic Data Types', diff: 'Easy', pts: 10, input: '10 20', output: '30' },
-          { order: 3, title: 'Input Parsing and Formatting Operations', diff: 'Easy', pts: 10, input: 'Alice 25', output: 'Name: Alice, Age: 25' }
-        ]
-      },
-      {
-        order: 2,
-        title: `Module 2: Control Structures & Logic Building`,
-        description: `Conditional statements, decision trees, and loop constructs for ${courseOrInternship.title}.`,
-        tasks: [
-          { order: 1, title: 'Conditional Branching and Range Evaluation', diff: 'Easy', pts: 10, input: '15', output: 'Odd Positive' },
-          { order: 2, title: 'Iterative Processing with For and While Loops', diff: 'Medium', pts: 15, input: '5', output: '15' },
-          { order: 3, title: 'Nested Loop Patterns and Search Algorithms', diff: 'Medium', pts: 15, input: '4', output: '*\n**\n***\n****' }
-        ]
-      },
-      {
-        order: 3,
-        title: `Module 3: Functions & Modular Code Design`,
-        description: `Defining functions, parameter passing, return values, and modular structuring in ${courseOrInternship.title}.`,
-        tasks: [
-          { order: 1, title: 'Function Declarations and Reusable Utilities', diff: 'Easy', pts: 10, input: '4 5', output: '20' },
-          { order: 2, title: 'Array/List Traversals and In-Place Mutations', diff: 'Medium', pts: 15, input: '1,2,3,4,5', output: '15' },
-          { order: 3, title: 'Recursion and Memory Stack Trace Analysis', diff: 'Hard', pts: 20, input: '5', output: '120' }
-        ]
-      },
-      {
-        order: 4,
-        title: `Module 4: Advanced Concepts & Mini Capstone`,
-        description: `Object-oriented principles, error handling, and end-to-end practical project exercises for ${courseOrInternship.title}.`,
-        tasks: [
-          { order: 1, title: 'Class Instantiation and Attribute Encapsulation', diff: 'Medium', pts: 15, input: 'Bank 1000', output: 'Balance: 1000' },
-          { order: 2, title: 'Exception Handling and Robust Error Management', diff: 'Hard', pts: 20, input: '10 0', output: 'Error: Division by zero' },
-          { order: 3, title: 'End-to-End Hands-on Practical Coding Project', diff: 'Hard', pts: 25, input: 'Project Alpha', output: 'Project Configured Successfully' }
-        ]
-      }
-    ];
-
-    const allStarterTasks = [];
-    for (const mData of moduleTemplates) {
-      const mod = await Module.create({
-        courseId,
-        domain: domainSlug,
-        title: mData.title,
-        description: mData.description,
-        order: mData.order,
-        isPublished: true
-      });
-
-      for (const tData of mData.tasks) {
-        allStarterTasks.push({
-          moduleId: mod._id,
-          courseId: courseId || mod._id,
-          domain: domainSlug,
-          title: tData.title,
-          description: `Practical task exercise covering ${tData.title} in ${courseOrInternship.title}.`,
-          sampleInput: tData.input,
-          sampleOutput: tData.output,
-          expectedOutput: tData.output,
-          difficulty: tData.diff,
-          points: tData.pts,
-          order: tData.order,
-          isEnabled: true,
-          isActive: true,
-          testCases: [
-            { input: tData.input, expectedOutput: tData.output, isHidden: false, explanation: 'Sample verification test case.' },
-            { input: tData.input + ' extra', expectedOutput: tData.output, isHidden: true, explanation: 'Hidden verification test case.' }
-          ]
-        });
-      }
-    }
-
-    if (allStarterTasks.length > 0) {
-      await DomainTask.insertMany(allStarterTasks, { ordered: false });
-    }
-  } catch (err) {
-    console.error('autoGenerateSyllabusModules error:', err);
-  }
-}
-
 // Helper: Process text, PDF file, or auto-generated syllabus modules upon creation
 async function processSyllabusForCourseOrInternship(courseOrInternship, type = 'course', req) {
-  try {
-    const courseId = type === 'course' ? courseOrInternship._id : null;
-    const domainSlug = (courseOrInternship.slug || courseOrInternship.domain || courseOrInternship.title).toLowerCase().replace(/[^a-z0-9]/g, '');
-    const tasksPerModule = Math.min(15, Math.max(10, parseInt(req.body?.tasksPerModule, 10) || 12));
+  const courseId = type === 'course' ? courseOrInternship._id : null;
+  const domainSlug = (courseOrInternship.slug || courseOrInternship.domain || courseOrInternship.title).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const tasksPerModule = Math.min(15, Math.max(10, parseInt(req.body?.tasksPerModule, 10) || 12));
 
-    let rawText = req.body?.syllabusText || '';
+  let rawText = req.body?.syllabusText || '';
 
-    // If PDF file uploaded via multer
-    if (req.file) {
-      const extracted = await extractTextFromPdf(req.file.buffer);
-      if (extracted && extracted.trim()) {
-        rawText = extracted;
-      }
+  // If PDF file uploaded via multer
+  if (req.file) {
+    const extracted = await extractTextFromPdf(req.file.buffer);
+    if (!extracted || !isReadableSyllabusText(extracted)) {
+      throw new Error('Unable to extract readable text from the uploaded PDF. The file may be corrupt, scanned, or empty. Please upload a valid text-based PDF syllabus.');
     }
+    rawText = extracted;
+  }
 
-    if (rawText && rawText.trim()) {
-      const parsedModules = splitTextIntoModules(rawText, domainSlug);
-      if (parsedModules && parsedModules.length > 0) {
-        const allTasksToInsert = [];
-        for (let i = 0; i < parsedModules.length; i++) {
-          const pMod = parsedModules[i];
-          const modOrder = i + 1;
-          const mod = await Module.create({
-            courseId,
+  if (rawText && rawText.trim()) {
+    const parsedModules = splitTextIntoModules(rawText, domainSlug);
+    if (!parsedModules || parsedModules.length === 0) {
+      if (req.file) {
+        throw new Error('Could not parse any curriculum modules from the uploaded PDF. Please ensure the syllabus contains identifiable module sections or topic lists.');
+      }
+    } else {
+      const allTasksToInsert = [];
+      for (let i = 0; i < parsedModules.length; i++) {
+        const pMod = parsedModules[i];
+        const modOrder = i + 1;
+
+        // Detect technology for this specific module
+        const modTech = detectTechnology({
+          topic: (pMod.topics && pMod.topics[0]) || pMod.title,
+          moduleTitle: pMod.title,
+          courseTitle: courseOrInternship.title,
+          domainKey: domainSlug
+        });
+
+        const mod = await Module.create({
+          courseId,
+          domain: domainSlug,
+          title: pMod.title,
+          description: pMod.description || `Syllabus module covering ${pMod.title}.`,
+          topics: (Array.isArray(pMod.topics) && pMod.topics.length > 0) ? pMod.topics : [pMod.title],
+          duration: pMod.duration || '1 hr',
+          order: modOrder,
+          isPublished: true,
+          technology: modTech.name || courseOrInternship.title,
+          compiler: modTech.compilerId || 'javascript'
+        });
+
+        const generatedTasks = generateTasksForModule(pMod, domainSlug, tasksPerModule, parsedModules, courseOrInternship);
+        for (let j = 0; j < generatedTasks.length; j++) {
+          const gTask = generatedTasks[j];
+          allTasksToInsert.push({
+            moduleId: mod._id,
+            courseId: courseId || mod._id,
             domain: domainSlug,
-            title: pMod.title,
-            description: pMod.description || `Syllabus module covering ${pMod.title}.`,
-            order: modOrder,
-            isPublished: true
+            title: gTask.title,
+            description: gTask.description || `Practice exercise for ${gTask.title}.`,
+            instructions: gTask.instructions || '',
+            problemStatement: gTask.problemStatement || '',
+            inputFormat: gTask.inputFormat || '',
+            outputFormat: gTask.outputFormat || '',
+            constraints: gTask.constraints || '',
+            sampleInput: gTask.sampleInput || '',
+            sampleOutput: gTask.sampleOutput || '',
+            sampleInput2: gTask.sampleInput2 || '',
+            sampleOutput2: gTask.sampleOutput2 || '',
+            expectedOutput: gTask.expectedOutput || '',
+            starterCode: gTask.starterCode || '',
+            referenceSolution: gTask.referenceSolution || '',
+            explanation: gTask.explanation || '',
+            difficulty: gTask.difficulty || 'Easy',
+            points: gTask.points || 10,
+            order: j + 1,
+            isEnabled: true,
+            isActive: true,
+            verificationStatus: 'pending',
+            isTested: false,
+            compiler: gTask.compiler || modTech.compilerId || 'javascript',
+            subtitle: gTask.subtitle || '',
+            questionCategory: gTask.questionCategory || 'CODING',
+            evaluationMethod: gTask.evaluationMethod || 'coding',
+            evaluationRubric: gTask.evaluationRubric || null,
+            practiceDatabase: gTask.practiceDatabase || null,
+            testCases: gTask.testCases || []
           });
-
-          const generatedTasks = generateTasksForModule(pMod, domainSlug, tasksPerModule);
-          for (let j = 0; j < generatedTasks.length; j++) {
-            const gTask = generatedTasks[j];
-            allTasksToInsert.push({
-              moduleId: mod._id,
-              courseId: courseId || mod._id,
-              domain: domainSlug,
-              title: gTask.title,
-              description: gTask.description || `Practice exercise for ${gTask.title}.`,
-              instructions: gTask.instructions || '',
-              problemStatement: gTask.problemStatement || '',
-              inputFormat: gTask.inputFormat || '',
-              outputFormat: gTask.outputFormat || '',
-              constraints: gTask.constraints || '',
-              sampleInput: gTask.sampleInput || '',
-              sampleOutput: gTask.sampleOutput || '',
-              sampleInput2: gTask.sampleInput2 || '',
-              sampleOutput2: gTask.sampleOutput2 || '',
-              expectedOutput: gTask.expectedOutput || '',
-              starterCode: gTask.starterCode || '',
-              referenceSolution: gTask.referenceSolution || '',
-              explanation: gTask.explanation || '',
-              difficulty: gTask.difficulty || 'Easy',
-              points: gTask.points || 10,
-              order: j + 1,
-              isEnabled: true,
-              isActive: true,
-              testCases: gTask.testCases || []
-            });
-          }
         }
-
-        if (allTasksToInsert.length > 0) {
-          await DomainTask.insertMany(allTasksToInsert, { ordered: false });
-        }
-        return;
       }
-    }
 
-    // Fallback to auto-generate standard 4 modules if no custom text/file was supplied
+      if (allTasksToInsert.length > 0) {
+        await DomainTask.insertMany(allTasksToInsert, { ordered: false });
+      }
+      return;
+    }
+  }
+
+  // Fallback ONLY when NO PDF was uploaded
+  if (!req.file) {
     await autoGenerateSyllabusModules(courseOrInternship, type);
-  } catch (err) {
-    console.error('processSyllabusForCourseOrInternship error:', err);
-    await autoGenerateSyllabusModules(courseOrInternship, type);
+  } else {
+    throw new Error('Syllabus parsing failed for uploaded PDF. Predefined fallback modules were prevented to avoid curriculum pollution.');
   }
 }
 
@@ -469,7 +377,16 @@ exports.createCourse = async (req, res) => {
     });
 
     // Auto-generate or process custom syllabus modules for student side
-    await processSyllabusForCourseOrInternship(course, 'course', req);
+    try {
+      await processSyllabusForCourseOrInternship(course, 'course', req);
+    } catch (syllabusErr) {
+      console.error('Course creation aborted due to syllabus processing error:', syllabusErr.message);
+      await Course.findByIdAndDelete(course._id);
+      return res.status(400).json({
+        success: false,
+        message: syllabusErr.message || 'Failed to process syllabus. Course creation cancelled.'
+      });
+    }
 
     // Automatically generate questions across all 4 modules (Interview Arena, Game Hub, Mock Interview, Testing & Practice) in background
     try {
@@ -595,7 +512,16 @@ exports.createInternship = async (req, res) => {
     });
 
     // Auto-generate or process custom syllabus modules for student side
-    await processSyllabusForCourseOrInternship(internship, 'internship', req);
+    try {
+      await processSyllabusForCourseOrInternship(internship, 'internship', req);
+    } catch (syllabusErr) {
+      console.error('Internship creation aborted due to syllabus processing error:', syllabusErr.message);
+      await Internship.findByIdAndDelete(internship._id);
+      return res.status(400).json({
+        success: false,
+        message: syllabusErr.message || 'Failed to process syllabus. Internship creation cancelled.'
+      });
+    }
 
     return res.status(201).json({
       success: true,
@@ -727,10 +653,11 @@ exports.getCourseDetail = async (req, res) => {
 
     const domainSlug = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Fetch published modules for this course/domain
+    // Fetch published active modules strictly belonging to this course
     const modules = await Module.find({
-      $or: [{ courseId: course._id }, { domain: domainSlug }],
-      isPublished: { $ne: false }
+      courseId: course._id,
+      isPublished: { $ne: false },
+      isArchived: { $ne: true }
     }).sort({ order: 1 });
 
     const moduleIds = modules.map(m => m._id);
@@ -738,7 +665,8 @@ exports.getCourseDetail = async (req, res) => {
     // Fetch active tasks that belong to these published modules
     const tasks = await DomainTask.find({
       moduleId: { $in: moduleIds },
-      isActive: { $ne: false }
+      isActive: { $ne: false },
+      isArchived: { $ne: true }
     }).sort({ order: 1 });
 
     const tasksByModule = {};
@@ -786,12 +714,27 @@ exports.deleteCourse = async (req, res) => {
       course.domain = course.domainId.name;
     }
 
+    // Protect existing student records: Prevent deleting course if students are currently enrolled
+    const enrolledStudentsCount = await StudentProfile.countDocuments({ enrolledCourseId: courseId });
+    if (enrolledStudentsCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete course "${course.title}" because ${enrolledStudentsCount} student(s) are currently enrolled in it. Please reassign the students before deleting.`
+      });
+    }
+
     const domainSlug = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
 
     await Module.deleteMany({
       $or: [{ courseId: course._id }, { domain: domainSlug }]
     });
     await DomainTask.deleteMany({
+      $or: [{ courseId: course._id }, { domain: domainSlug }]
+    });
+    await InterviewQuestion.deleteMany({
+      $or: [{ courseId: course._id }, { domain: domainSlug }]
+    });
+    await SyllabusGenerationJob.deleteMany({
       $or: [{ courseId: course._id }, { domain: domainSlug }]
     });
     await Course.findByIdAndDelete(courseId);
@@ -819,7 +762,25 @@ exports.updateCourse = async (req, res) => {
       course.domain = course.domainId.name;
     }
 
-    if (title !== undefined) course.title = title.trim();
+    if (title !== undefined) {
+      const trimmedTitle = title.trim();
+      if (!trimmedTitle) {
+        return res.status(400).json({ success: false, message: 'Course title cannot be empty.' });
+      }
+      if (trimmedTitle.toLowerCase() !== course.title.toLowerCase()) {
+        const dupTitle = await Course.findOne({
+          _id: { $ne: course._id },
+          title: { $regex: new RegExp(`^${trimmedTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+        });
+        if (dupTitle) {
+          return res.status(400).json({
+            success: false,
+            message: `A course with title "${trimmedTitle}" already exists.`
+          });
+        }
+      }
+      course.title = trimmedTitle;
+    }
     if (description !== undefined) course.description = description.trim();
     
     // Maintain Associated Domain directly as the primary classification
@@ -850,7 +811,9 @@ exports.updateCourse = async (req, res) => {
         return res.status(400).json({ success: false, message: 'Course duration must be a positive number.' });
       }
       course.durationValue = dVal;
-      course.durationWeeks = (course.durationUnit === 'Months') ? dVal * 4 : dVal;
+      course.durationWeeks = (course.durationUnit === 'Months') 
+        ? dVal * 4 
+        : (course.durationUnit === 'Days' ? Math.ceil(dVal / 7) : dVal);
     }
     if (req.body.durationUnit !== undefined) {
       if (!['Weeks', 'Months', 'Days'].includes(req.body.durationUnit)) {
@@ -858,7 +821,9 @@ exports.updateCourse = async (req, res) => {
       }
       course.durationUnit = req.body.durationUnit;
       if (course.durationValue) {
-        course.durationWeeks = course.durationUnit === 'Months' ? course.durationValue * 4 : course.durationValue;
+        course.durationWeeks = course.durationUnit === 'Months' 
+          ? course.durationValue * 4 
+          : (course.durationUnit === 'Days' ? Math.ceil(course.durationValue / 7) : course.durationValue);
       }
     }
     if (course.durationValue && course.durationUnit) {
@@ -924,10 +889,21 @@ exports.updateCourse = async (req, res) => {
 
     await course.save();
 
+    // Safely update denormalized courseTitle in CourseEnvironmentConfig and SyllabusGenerationJob
+    try {
+      const CourseEnvironmentConfig = require('../models/CourseEnvironmentConfig');
+      await CourseEnvironmentConfig.updateMany(
+        { courseId: course._id },
+        { $set: { courseTitle: course.title, domain: course.domain } }
+      );
+    } catch (ignoreErr) {}
+
+    const updatedCourse = await Course.findById(course._id).populate('domainId', 'name slug');
+
     return res.json({
       success: true,
-      message: `Course "${course.title}" updated successfully.`,
-      data: course
+      message: `Course "${updatedCourse.title}" updated successfully.`,
+      data: updatedCourse
     });
   } catch (err) {
     console.error('updateCourse error:', err);
@@ -1435,11 +1411,9 @@ exports.deleteCourseCategory = async (req, res) => {
 // Technical Domain Management (Dynamic Add & Rename Domains)
 // ─────────────────────────────────────────────────────────
 
-// GET /api/admin/domain-management/domains
+// GET /api/admin/management/domains
 exports.getTechnicalDomains = async (req, res) => {
   try {
-    await ensureInitialDomains();
-
     const [domains, categories, courses] = await Promise.all([
       Domain.find().sort({ name: 1 }).lean(),
       CourseCategory.find({}, 'domain').lean(),
@@ -1480,7 +1454,7 @@ exports.getTechnicalDomains = async (req, res) => {
   }
 };
 
-// POST /api/admin/domain-management/domains
+// POST /api/admin/management/domains
 exports.createTechnicalDomain = async (req, res) => {
   try {
     const { name, description } = req.body;
@@ -1529,7 +1503,7 @@ exports.createTechnicalDomain = async (req, res) => {
   }
 };
 
-// PUT /api/admin/domain-management/domains/:domainId
+// PUT /api/admin/management/domains/:domainId
 // Rename domain & maintain existing relationships everywhere across the platform
 exports.updateTechnicalDomain = async (req, res) => {
   try {
@@ -1640,7 +1614,7 @@ exports.updateTechnicalDomain = async (req, res) => {
   }
 };
 
-// DELETE /api/admin/domain-management/domains/:domainId
+// DELETE /api/admin/management/domains/:domainId
 exports.deleteTechnicalDomain = async (req, res) => {
   try {
     const { domainId } = req.params;

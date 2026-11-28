@@ -14,9 +14,9 @@ const routesToTest = [
   { method: 'GET', url: '/api/health' },
   { method: 'GET', url: '/api/monitoring/system-health' },
 
-  // Admin Domain Management
-  { method: 'GET', url: '/api/admin/domain-management/all' },
-  { method: 'GET', url: '/api/admin/domain-management/courses' },
+  // Admin Management (Courses, Internships, Projects)
+  { method: 'GET', url: '/api/admin/management/all' },
+  { method: 'GET', url: '/api/admin/management/courses' },
   { method: 'GET', url: '/api/admin/syllabus/generation-status/overall' },
 
   // LMS

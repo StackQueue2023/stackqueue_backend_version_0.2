@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const StudentProfile = require('../models/StudentProfile');
 const Course = require('../models/Course');
@@ -330,10 +331,36 @@ exports.adminCreateStudent = async (req, res) => {
     const normEmail = email ? email.trim().toLowerCase() : '';
     const normUsername = username ? username.trim().toLowerCase() : '';
 
-    // Validate course mapping and auto-generate ID if needed
-    let targetCourse = courseId ? await Course.findById(courseId) : null;
-    if (!targetCourse && normStudentId) {
-      targetCourse = await resolveCourseFromStudentId(normStudentId);
+    // 1. STRICT RESTRICTION: Course Must Exist Before Student Creation
+    const activeCourseCount = await Course.countDocuments({ isActive: { $ne: false } });
+    if (activeCourseCount === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please create a course before adding students.'
+      });
+    }
+
+    // 2. STRICT RESTRICTION: Course Selection is Mandatory
+    if (!courseId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Course selection is mandatory. Please select an existing course.'
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(courseId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid Course ID format. Course must exist in database.'
+      });
+    }
+
+    const targetCourse = await Course.findOne({ _id: courseId, isActive: { $ne: false } });
+    if (!targetCourse) {
+      return res.status(400).json({
+        success: false,
+        message: 'Selected course does not exist or has been deleted. Please select a valid existing course.'
+      });
     }
 
     if (targetCourse) {
@@ -2499,7 +2526,32 @@ exports.adminUpdateStudent = async (req, res) => {
     // Update StudentProfile fields
     if (normStudentId) profile.studentId = normStudentId;
     if (learningMode) profile.learningMode = (learningMode === 'OFFLINE' ? 'OFFLINE' : 'ONLINE');
-    if (courseId !== undefined) profile.enrolledCourseId = courseId || null;
+    if (courseId !== undefined) {
+      if (!courseId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Course selection is mandatory. Please select an existing course.'
+        });
+      }
+      if (!mongoose.Types.ObjectId.isValid(courseId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid Course ID format. Course must exist in database.'
+        });
+      }
+      const updatedCourseDoc = await Course.findOne({ _id: courseId, isActive: { $ne: false } });
+      if (!updatedCourseDoc) {
+        return res.status(400).json({
+          success: false,
+          message: 'Selected course does not exist or has been deleted. Please select a valid existing course.'
+        });
+      }
+      profile.enrolledCourseId = updatedCourseDoc._id;
+      profile.domain = updatedCourseDoc.slug || updatedCourseDoc.category || '';
+      profile.courseDuration = updatedCourseDoc.durationText || (updatedCourseDoc.durationWeeks ? `${updatedCourseDoc.durationWeeks} Weeks` : '12 Weeks');
+      profile.courseDurationWeeks = updatedCourseDoc.durationWeeks || 12;
+      profile.totalHours = updatedCourseDoc.totalHours || 120;
+    }
     if (tutorId !== undefined) profile.assignedTutorId = tutorId || null;
     if (req.body.monthlyFee !== undefined && !isNaN(Number(req.body.monthlyFee)) && Number(req.body.monthlyFee) >= 0) {
       const updatedFee = Number(req.body.monthlyFee);

@@ -28,7 +28,8 @@ router.get('/stats', syllabusController.getSyllabusStats);
 router.get('/coverage-report', syllabusController.getSyllabusCoverageReport);
 router.post('/sync-coverage', syllabusController.syncSyllabusCoverage);
 
-// PDF Syllabus Upload & Automatic 10-15 Task Generator
+// PDF Syllabus Preview & Upload + Automatic 10-15 Task Generator
+router.post('/preview-pdf', upload.single('file'), syllabusController.previewSyllabusPdf);
 router.post('/upload-pdf', upload.single('file'), syllabusController.uploadSyllabusPdf);
 
 // Modules
@@ -61,5 +62,10 @@ router.post('/question/:type/:id/override', syllabusController.overrideQuestion)
 router.get('/flagged-questions/:courseId', syllabusController.getFlaggedQuestions);
 router.patch('/question/:type/:id/verification', syllabusController.updateVerificationStatus);
 router.post('/publish-questions/:courseId', syllabusController.publishCourseQuestions);
+
+// Orphaned Questions Inspection & Recovery
+router.get('/orphaned-questions', syllabusController.getOrphanedQuestions);
+router.post('/orphaned-questions/recover', syllabusController.recoverOrphanedQuestions);
+router.delete('/orphaned-questions/purge', syllabusController.purgeOrphanedQuestions);
 
 module.exports = router;

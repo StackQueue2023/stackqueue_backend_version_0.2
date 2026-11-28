@@ -12,57 +12,67 @@ const Module = require('../models/Module');
 const DomainTask = require('../models/DomainTask');
 const StudentModuleStatus = require('../models/StudentModuleStatus');
 const StudentDomainProgress = require('../models/StudentDomainProgress');
-const { autoGenerateSyllabusModules } = require('./adminDomainController');
+const { autoGenerateSyllabusModules } = require('../services/autoSyllabusService');
+const cache = require('../services/cacheService');
 
 
 // GET /api/student/dashboard
 exports.getDashboard = async (req, res) => {
   try {
     const studentUserId = req.user._id;
-    let profile = await StudentProfile.findOne({ userId: studentUserId })
-      .populate('collegeId')
-      .populate('batchId')
-      .populate('enrolledCourseId');
+    const cacheKey = `student:dashboard:${studentUserId.toString()}`;
 
-    if (!profile) {
-      profile = await StudentProfile.create({ userId: studentUserId });
-    }
+    const dashboardData = await cache.getOrSet(cacheKey, 20, async () => {
+      const todayStr = new Date().toISOString().split('T')[0];
 
-    // Today's daily challenge
-    const todayStr = new Date().toISOString().split('T')[0];
-    const dailyChallenge = await DailyChallenge.findOne({ date: todayStr }).populate('challenges.challengeId');
+      const [
+        existingProfile,
+        dailyChallenge,
+        recentBadges,
+        activeProject,
+        todayAttendance,
+        recentFeedback,
+        recentXp
+      ] = await Promise.all([
+        StudentProfile.findOne({ userId: studentUserId })
+          .populate('collegeId', 'name code city')
+          .populate('batchId', 'name code department academicYear')
+          .populate('enrolledCourseId', 'title slug category domain icon color durationWeeks totalHours')
+          .lean(),
+        DailyChallenge.findOne({ date: todayStr })
+          .populate('challenges.challengeId', 'title difficulty domain xpReward')
+          .lean(),
+        StudentBadge.find({ studentId: studentUserId })
+          .sort({ earnedAt: -1 })
+          .limit(4)
+          .populate('badgeId', 'name icon description')
+          .lean(),
+        Project.findOne({
+          $or: [{ assignedStudentId: studentUserId }, { teamMembers: studentUserId }]
+        }).select('title status domain deadline progressPercentage').lean(),
+        Attendance.findOne({
+          userId: studentUserId,
+          date: todayStr
+        }).select('status').lean(),
+        TrainerFeedback.find({ studentId: studentUserId })
+          .sort({ createdAt: -1 })
+          .limit(3)
+          .populate('trainerId', 'name avatar')
+          .lean(),
+        XPTransaction.find({ studentId: studentUserId })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .select('amount reason feature createdAt')
+          .lean()
+      ]);
 
-    // Recent badges
-    const recentBadges = await StudentBadge.find({ studentId: studentUserId })
-      .sort({ earnedAt: -1 })
-      .limit(4)
-      .populate('badgeId');
+      let profile = existingProfile;
+      if (!profile) {
+        const created = await StudentProfile.create({ userId: studentUserId });
+        profile = created.toObject();
+      }
 
-    // Active project
-    const activeProject = await Project.findOne({
-      $or: [{ assignedStudentId: studentUserId }, { teamMembers: studentUserId }]
-    });
-
-    // Today's attendance
-    const todayAttendance = await Attendance.findOne({
-      userId: studentUserId,
-      date: todayStr
-    });
-
-    // Recent trainer feedback
-    const recentFeedback = await TrainerFeedback.find({ studentId: studentUserId })
-      .sort({ createdAt: -1 })
-      .limit(3)
-      .populate('trainerId', 'name avatar');
-
-    // Recent XP transactions
-    const recentXp = await XPTransaction.find({ studentId: studentUserId })
-      .sort({ createdAt: -1 })
-      .limit(5);
-
-    return res.json({
-      success: true,
-      data: {
+      return {
         profile,
         dailyChallenge,
         recentBadges,
@@ -70,7 +80,12 @@ exports.getDashboard = async (req, res) => {
         todayAttendance: todayAttendance ? todayAttendance.status : 'Not Marked',
         recentFeedback,
         recentXp
-      }
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: dashboardData
     });
   } catch (error) {
     console.error('getDashboard error:', error);

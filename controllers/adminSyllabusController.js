@@ -32,8 +32,11 @@ const {
 } = require('../services/syllabusBackgroundJobService');
 const {
   validateQuestionContent,
-  calculateCourseQuestionCounts
+  calculateCourseQuestionCounts,
+  getOverallPlatformQuestionStats,
+  invalidateCourseCountsCache
 } = require('../services/questionManagementService');
+const { applyAuthoritativeStatus } = require('../services/questionCountService');
 
 // Standard domains configuration
 const DOMAIN_CONFIG = {
@@ -75,11 +78,10 @@ const DOMAIN_CONFIG = {
   }
 };
 
-// Helper: Ensure domain has a Course record in DB without overwriting unrelated courses
-async function ensureDomainCourse(domainKey, courseId = null, courseTitle = null) {
+// Helper: Find existing Course record in DB without creating fake/dummy records
+async function findDomainCourse(domainKey, courseId = null, courseTitle = null) {
   if (courseId) {
-    const c = await Course.findById(courseId);
-    if (c) return c;
+    return await Course.findById(courseId);
   }
 
   const dKey = (domainKey || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -96,61 +98,60 @@ async function ensureDomainCourse(domainKey, courseId = null, courseTitle = null
 
   if (DOMAIN_CONFIG[dKey]) {
     const conf = DOMAIN_CONFIG[dKey];
-    let course = await Course.findOne({
+    const course = await Course.findOne({
       $or: [{ slug: conf.slug }, { title: conf.title }]
     });
-
-    if (!course) {
-      course = await Course.create({
-        title: conf.title,
-        slug: conf.slug,
-        description: `Comprehensive syllabus and practical project training for ${conf.label}.`,
-        category: 'Software Development',
-        icon: conf.icon,
-        color: conf.color,
-        durationWeeks: 12,
-        totalHours: 120,
-        isActive: true
-      });
-    }
-    return course;
+    if (course) return course;
   }
 
-  // If domainKey is custom, search by dKey or create custom course
-  let customCourse = await Course.findOne({
+  // Search by slug or title match
+  return await Course.findOne({
     $or: [
       { slug: dKey },
       { title: { $regex: new RegExp('^' + (courseTitle || dKey).trim().replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&') + '$', 'i') } }
     ]
   });
+}
 
-  if (!customCourse) {
-    const titleToUse = courseTitle || domainKey.toUpperCase();
-    customCourse = await Course.create({
-      title: titleToUse,
-      slug: dKey || 'custom-course',
-      description: `Comprehensive syllabus training for ${titleToUse}.`,
+// Helper: Ensure domain has a Course record in DB (explicit creation on upload/save only)
+async function ensureDomainCourse(domainKey, courseId = null, courseTitle = null) {
+  const existing = await findDomainCourse(domainKey, courseId, courseTitle);
+  if (existing) return existing;
+
+  const dKey = (domainKey || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (DOMAIN_CONFIG[dKey]) {
+    const conf = DOMAIN_CONFIG[dKey];
+    return await Course.create({
+      title: conf.title,
+      slug: conf.slug,
+      description: `Comprehensive syllabus and practical project training for ${conf.label}.`,
       category: 'Software Development',
+      icon: conf.icon,
+      color: conf.color,
       durationWeeks: 12,
       totalHours: 120,
       isActive: true
     });
   }
 
-  return customCourse;
+  const titleToUse = courseTitle || domainKey.toUpperCase();
+  return await Course.create({
+    title: titleToUse,
+    slug: dKey || 'custom-course',
+    description: `Comprehensive syllabus training for ${titleToUse}.`,
+    category: 'Software Development',
+    durationWeeks: 12,
+    totalHours: 120,
+    isActive: true
+  });
 }
 
 // ─────────────────────────────────────────────────────────
 // 1. GET /api/admin/syllabus/domains
-// Returns all 4 domains with their course info & syllabus counts
+// Returns active domains with their course info & syllabus counts
 // ─────────────────────────────────────────────────────────
 exports.getDomainsOverview = async (req, res) => {
   try {
-    // Ensure standard 4 domains have courses
-    for (const d of Object.keys(DOMAIN_CONFIG)) {
-      await ensureDomainCourse(d);
-    }
-
     const courses = await Course.find({ isActive: true });
     const result = [];
     const processedDomains = new Set();
@@ -169,15 +170,15 @@ exports.getDomainsOverview = async (req, res) => {
       };
 
       const totalModules = await Module.countDocuments({
-        $or: [{ domain: dKey }, { courseId: course._id }],
+        courseId: course._id,
         isPublished: { $ne: false }
       });
 
       const totalTasks = await DomainTask.countDocuments({
-        $or: [{ domain: dKey }, { courseId: course._id }]
+        courseId: course._id
       });
       const activeTasks = await DomainTask.countDocuments({
-        $or: [{ domain: dKey }, { courseId: course._id }],
+        courseId: course._id,
         isActive: true
       });
 
@@ -208,18 +209,33 @@ exports.getDomainsOverview = async (req, res) => {
 // ─────────────────────────────────────────────────────────
 exports.getSyllabusStats = async (req, res) => {
   try {
-    const { domain } = req.query;
+    const { domain, courseId } = req.query;
 
-    if (domain) {
-      const course = await ensureDomainCourse(domain);
+    if (courseId || domain) {
+      const course = courseId ? await Course.findById(courseId) : await findDomainCourse(domain);
+      if (!course) {
+        return res.json({
+          success: true,
+          data: {
+            domain: domain || 'course',
+            domainLabel: domain ? (DOMAIN_CONFIG[domain]?.label || domain) : 'Course',
+            totalDomains: await Course.countDocuments({ isActive: true }),
+            totalModules: 0,
+            totalTasks: 0,
+            activeTasks: 0
+          }
+        });
+      }
+
       const totalModules = await Module.countDocuments({
-        $or: [{ domain }, { courseId: course._id }]
+        courseId: course._id,
+        isPublished: { $ne: false }
       });
       const totalTasks = await DomainTask.countDocuments({
-        $or: [{ domain }, { courseId: course._id }]
+        courseId: course._id
       });
       const activeTasks = await DomainTask.countDocuments({
-        $or: [{ domain }, { courseId: course._id }],
+        courseId: course._id,
         isActive: true
       });
       const totalDomains = await Course.countDocuments({ isActive: true });
@@ -227,8 +243,9 @@ exports.getSyllabusStats = async (req, res) => {
       return res.json({
         success: true,
         data: {
-          domain,
+          domain: (course.slug || domain || '').toLowerCase(),
           domainLabel: course.title || domain,
+          courseId: course._id,
           totalDomains,
           totalModules,
           totalTasks,
@@ -237,11 +254,26 @@ exports.getSyllabusStats = async (req, res) => {
       });
     }
 
-    // Overall across all domains
-    const totalDomains = await Course.countDocuments({ isActive: true });
-    const totalModules = await Module.countDocuments();
-    const totalTasks = await DomainTask.countDocuments();
-    const activeTasks = await DomainTask.countDocuments({ isActive: true });
+    // Overall across all active courses
+    const activeCourses = await Course.find({ isActive: true }).select('_id');
+    const validCourseIds = activeCourses.map(c => c._id);
+    const totalDomains = activeCourses.length;
+
+    if (totalDomains === 0) {
+      return res.json({
+        success: true,
+        data: {
+          totalDomains: 0,
+          totalModules: 0,
+          totalTasks: 0,
+          activeTasks: 0
+        }
+      });
+    }
+
+    const totalModules = await Module.countDocuments({ courseId: { $in: validCourseIds } });
+    const totalTasks = await DomainTask.countDocuments({ courseId: { $in: validCourseIds } });
+    const activeTasks = await DomainTask.countDocuments({ courseId: { $in: validCourseIds }, isActive: true });
 
     return res.json({
       success: true,
@@ -266,24 +298,39 @@ exports.getModulesWithTasks = async (req, res) => {
   try {
     const domain = (req.query.domain || 'java').toLowerCase();
     const search = (req.query.search || '').trim().toLowerCase();
+    const courseId = req.query.courseId;
 
-    const course = await ensureDomainCourse(domain);
+    let course = null;
+    if (courseId) {
+      course = await Course.findById(courseId);
+    }
+    if (!course) {
+      course = await findDomainCourse(domain);
+    }
 
-    // Sync any older modules that have courseId but missing domain
-    await Module.updateMany(
-      { courseId: course._id, domain: { $exists: false } },
-      { $set: { domain } }
-    );
+    if (!course) {
+      return res.json({
+        success: true,
+        domain,
+        domainLabel: DOMAIN_CONFIG[domain]?.label || domain,
+        data: []
+      });
+    }
 
     const moduleFilter = {
-      $or: [{ domain }, { courseId: course._id }],
-      isPublished: { $ne: false }
+      courseId: course._id,
+      isPublished: { $ne: false },
+      isArchived: { $ne: true }
     };
 
     let modules = await Module.find(moduleFilter).sort({ order: 1 });
 
-    // Fetch all domain tasks for this domain
-    let tasks = await DomainTask.find({ domain }).sort({ order: 1 });
+    // Fetch all active, non-archived domain tasks for this course
+    let tasks = await DomainTask.find({
+      courseId: course._id,
+      isActive: { $ne: false },
+      isArchived: { $ne: true }
+    }).sort({ order: 1 });
 
     // Filter by search if provided
     if (search) {
@@ -358,7 +405,7 @@ exports.createModule = async (req, res) => {
     let moduleOrder = Number(order);
     if (!moduleOrder || isNaN(moduleOrder)) {
       const lastMod = await Module.findOne({
-        $or: [{ domain: domainKey }, { courseId: course._id }]
+        courseId: course._id
       }).sort({ order: -1 });
       moduleOrder = lastMod ? lastMod.order + 1 : 1;
     }
@@ -541,7 +588,7 @@ exports.createTask = async (req, res) => {
     }
 
     const taskDomain = (domain || mod.domain || 'java').toLowerCase();
-    const course = await ensureDomainCourse(taskDomain);
+    const course = (mod.courseId && await Course.findById(mod.courseId)) || await ensureDomainCourse(taskDomain);
 
     let taskOrder = Number(order);
     if (!taskOrder || isNaN(taskOrder)) {
@@ -746,6 +793,86 @@ exports.toggleTaskStatus = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────────────────
+// 11B. POST /api/admin/syllabus/preview-pdf
+// Extracts Module Title, Topic Title, and Subtitle separately for admin verification before saving
+// ─────────────────────────────────────────────────────────
+exports.previewSyllabusPdf = async (req, res) => {
+  try {
+    let rawText = req.body.text || '';
+    const domainKey = (req.body.domain || 'general').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const courseTitle = req.body.courseTitle || '';
+
+    if (req.file) {
+      const extracted = await extractTextFromPdf(req.file.buffer, courseTitle, domainKey);
+      if (!extracted || !extracted.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Unable to extract readable text from the uploaded PDF. Please upload a valid text-based PDF syllabus.'
+        });
+      }
+      rawText = extracted;
+    }
+
+    if (!rawText || !rawText.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'No syllabus content provided.'
+      });
+    }
+
+    const { detectTechnology } = require('../services/technologyDetectionEngine');
+    const { extractTitleAndSubtitle } = require('../services/syllabusTextSanitizer');
+    const detectedTech = detectTechnology({
+      topic: rawText.slice(0, 1500),
+      moduleTitle: '',
+      courseTitle,
+      domainKey
+    });
+
+    const parsedModules = splitTextIntoModules(rawText, domainKey);
+    const ambiguousFlags = [];
+
+    const structuredModules = (parsedModules || []).map((mod, idx) => {
+      const rawSubs = Array.isArray(mod.subtitles) ? mod.subtitles : [];
+      const topics = (mod.topics || []).map((t, tIdx) => {
+        const { title, subtitle } = extractTitleAndSubtitle(t);
+        return {
+          title: title || t,
+          subtitle: subtitle || rawSubs[tIdx] || ''
+        };
+      });
+
+      if (!mod.title || mod.title.length < 3) {
+        ambiguousFlags.push(`Module ${idx + 1} has an ambiguous title and needs admin review.`);
+      }
+
+      return {
+        order: mod.order || idx + 1,
+        moduleTitle: mod.title,
+        duration: mod.duration || '1 hr',
+        topics
+      };
+    });
+
+    if (structuredModules.length === 0) {
+      ambiguousFlags.push('Could not automatically detect clear module headings; admin review recommended.');
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        detectedTechnology: detectedTech?.name || 'General',
+        modules: structuredModules,
+        ambiguousFlags
+      }
+    });
+  } catch (err) {
+    console.error('previewSyllabusPdf error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to preview syllabus.' });
+  }
+};
+
+// ─────────────────────────────────────────────────────────
 // 12. POST /api/admin/syllabus/upload-pdf
 // Uploads PDF, parses syllabus, splits into modules, and
 // automatically creates 10-15 tasks per module as a reliable background job!
@@ -759,27 +886,96 @@ exports.uploadSyllabusPdf = async (req, res) => {
     const tasksPerModule = Math.min(15, Math.max(10, parseInt(req.body.tasksPerModule, 10) || 12));
     const isNewCourse = req.body.isNewCourse === 'true' || req.body.isNewCourse === true;
 
-    // 1. Extract text from uploaded PDF file if present with guaranteed fallbacks
+    // 1. Extract text from uploaded PDF file if present
     if (req.file) {
       try {
         const extracted = await extractTextFromPdf(req.file.buffer, courseTitle, domainKey);
         if (extracted && extracted.trim()) {
           rawText = extracted;
+        } else {
+          return res.status(400).json({
+            success: false,
+            message: 'Unable to extract text from the uploaded PDF. Please upload a valid text-based PDF syllabus.',
+            errorType: 'PDF_TEXT_EXTRACTION_FAILED'
+          });
         }
       } catch (pdfErr) {
-        console.warn('PDF parsing warning in uploadSyllabusPdf:', pdfErr.message);
-        rawText = generateDomainSyllabusText(courseTitle, domainKey);
+        console.warn('PDF parsing error in uploadSyllabusPdf:', pdfErr.message);
+        return res.status(400).json({
+          success: false,
+          message: 'Unable to extract text from the uploaded PDF. Please upload a valid text-based PDF syllabus.',
+          errorType: 'PDF_TEXT_EXTRACTION_FAILED'
+        });
       }
     }
 
     if (!rawText || !rawText.trim()) {
-      rawText = generateDomainSyllabusText(courseTitle, domainKey);
+      return res.status(400).json({
+        success: false,
+        message: 'No syllabus content provided. Please upload a PDF or enter syllabus text.',
+        errorType: 'NO_SYLLABUS_CONTENT'
+      });
     }
 
-    // 2. Ensure or Create Course
+    // 2. Identify actual technology and detect domain mismatch dynamically
+    const { detectTechnology } = require('../services/technologyDetectionEngine');
+    const detectedTech = detectTechnology({
+      topic: rawText.slice(0, 1500),
+      moduleTitle: '',
+      courseTitle,
+      domainKey
+    });
+
+    let domainWarning = null;
+    let effectiveDomainKey = domainKey;
+
+    const courseDomainNorm = (domainKey || '').toLowerCase();
+    const courseTitleNorm = (courseTitle || '').toLowerCase();
+    const detectedNameNorm = (detectedTech.name || '').toLowerCase();
+
+    const isDomainMismatch = (
+      (detectedNameNorm.includes('angular') && !courseDomainNorm.includes('angular') && !courseTitleNorm.includes('angular')) ||
+      (detectedNameNorm.includes('react') && !courseDomainNorm.includes('react') && !courseTitleNorm.includes('react')) ||
+      (detectedNameNorm.includes('python') && !courseDomainNorm.includes('python') && !courseTitleNorm.includes('python')) ||
+      (detectedNameNorm.includes('java') && !detectedNameNorm.includes('script') && !courseDomainNorm.includes('java') && !courseTitleNorm.includes('java')) ||
+      ((detectedNameNorm.includes('cpp') || detectedNameNorm.includes('c++')) && !courseDomainNorm.includes('cpp') && !courseDomainNorm.includes('c++') && !courseTitleNorm.includes('c++'))
+    );
+
+    if (isDomainMismatch) {
+      domainWarning = `Notice: Uploaded syllabus is for ${detectedTech.name}, but course is ${courseTitle}. Modules and questions are dynamically generated specifically for ${detectedTech.name}.`;
+      if (detectedNameNorm.includes('angular') || detectedNameNorm.includes('typescript')) effectiveDomainKey = 'angular';
+      else if (detectedNameNorm.includes('react')) effectiveDomainKey = 'react';
+      else if (detectedNameNorm.includes('python')) effectiveDomainKey = 'python';
+      else if (detectedNameNorm.includes('cpp') || detectedNameNorm.includes('c++')) effectiveDomainKey = 'cpp';
+      else if (detectedNameNorm.includes('sql')) effectiveDomainKey = 'sql';
+    }
+
+    // 3. Ensure or Create Course
     let course;
     if (targetCourseId) {
       course = await Course.findById(targetCourseId);
+      if (!course) {
+        return res.status(404).json({
+          success: false,
+          message: 'Selected course not found. Please select an existing valid course before updating syllabus.',
+          errorType: 'COURSE_NOT_FOUND'
+        });
+      }
+    }
+
+    // Strict Domain Mismatch Protection for Existing Courses:
+    // If an admin uploads a mismatched syllabus (e.g. C++ syllabus to a React course), report and reject the mismatch
+    // to prevent mixing unrelated course content or generating wrong compiler questions.
+    if (course && isDomainMismatch && !isNewCourse) {
+      if (req.body.forceUpdate !== 'true' && req.body.forceUpdate !== true) {
+        return res.status(400).json({
+          success: false,
+          errorType: 'SYLLABUS_DOMAIN_MISMATCH',
+          message: `Syllabus domain mismatch: The uploaded syllabus is for ${detectedTech.name}, but this course is "${course.title || courseTitle}". Please upload a matching syllabus for ${course.title || courseTitle}.`,
+          detectedTechnology: detectedTech.name,
+          courseTitle: course.title || courseTitle
+        });
+      }
     }
 
     if (!course && isNewCourse) {
@@ -800,11 +996,11 @@ exports.uploadSyllabusPdf = async (req, res) => {
         });
       }
     } else if (!course) {
-      course = await ensureDomainCourse(domainKey, targetCourseId, courseTitle);
+      course = await ensureDomainCourse(effectiveDomainKey, targetCourseId, courseTitle);
     }
 
-    // 3. Intelligently split text into structured modules
-    const parsedModules = splitTextIntoModules(rawText, domainKey);
+    // 4. Intelligently split text into structured modules based on actual syllabus content
+    const parsedModules = splitTextIntoModules(rawText, effectiveDomainKey);
 
     if (!parsedModules || parsedModules.length === 0) {
       return res.status(400).json({
@@ -814,23 +1010,88 @@ exports.uploadSyllabusPdf = async (req, res) => {
       });
     }
 
-    // Update Course metadata with PDF version and extraction tracking
-    if (course) {
-      course.syllabusPdfVersion = (course.syllabusPdfVersion || 0) + 1;
-      course.syllabusPdfFileName = req.file ? req.file.originalname : (course.syllabusPdfFileName || 'Syllabus_Document.pdf');
-      course.syllabusUploadedAt = new Date();
-      course.syllabusExtractionStatus = 'extracted';
-      await course.save().catch(() => {});
+    // 5. Complete Previous Syllabus Deactivation & Fresh Module Replacement
+    // Increment course.syllabusVersion so any prior jobs/modules are clearly separated
+    const nextVersion = (course.syllabusVersion || 1) + 1;
+    course.syllabusVersion = nextVersion;
+    course.syllabusPdfVersion = (course.syllabusPdfVersion || 0) + 1;
+    course.syllabusPdfFileName = req.file ? req.file.originalname : (course.syllabusPdfFileName || 'Syllabus_Document.pdf');
+    course.syllabusUploadedAt = new Date();
+    course.syllabusExtractionStatus = 'extracted';
+    if (detectedTech?.name) {
+      course.syllabusDetectedTechnology = detectedTech.name;
     }
 
-    // 4. Delegate heavy generation to resilient background job worker
-    // Returns immediately (< 400ms) with unique jobId so frontend HTTP request NEVER hangs or times out!
+    // Cancel any previous pending or generating jobs for this course
+    await SyllabusGenerationJob.updateMany(
+      { courseId: course._id, status: { $in: ['generating', 'pending'] } },
+      { $set: { status: 'cancelled', error: 'Superceded by newer syllabus upload.' } }
+    ).catch(() => {});
+
+    // Cleanly archive or delete old modules for this course
+    const existingCourseModules = await Module.find({ courseId: course._id });
+    for (const em of existingCourseModules) {
+      const hasProgress = await StudentDomainProgress.countDocuments({
+        moduleId: em._id,
+        status: { $in: ['in_progress', 'completed'] }
+      });
+      if (hasProgress > 0) {
+        em.isPublished = false;
+        em.isArchived = true;
+        await em.save().catch(() => {});
+        await DomainTask.updateMany({ moduleId: em._id }, { $set: { isActive: false, isArchived: true } });
+      } else {
+        await DomainTask.deleteMany({ moduleId: em._id });
+        await Module.findByIdAndDelete(em._id);
+      }
+    }
+
+    // Remove obsolete unattempted interview questions for this course
+    await InterviewQuestion.deleteMany({ courseId: course._id });
+
+    // Synchronously create fresh Module documents in MongoDB for the new syllabus
+    const createdModules = [];
+    for (let i = 0; i < parsedModules.length; i++) {
+      const pMod = parsedModules[i];
+      const modDoc = await Module.create({
+        courseId: course._id,
+        domain: effectiveDomainKey,
+        title: pMod.title,
+        description: pMod.description || `Comprehensive module covering ${pMod.title}.`,
+        topics: (Array.isArray(pMod.topics) && pMod.topics.length > 0) ? pMod.topics : [pMod.title],
+        duration: pMod.duration || '1 hr',
+        order: i + 1,
+        syllabusVersion: nextVersion,
+        technology: detectedTech?.name || course.title,
+        compiler: detectedTech?.compilerId || 'javascript',
+        isPublished: true,
+        isArchived: false
+      });
+      createdModules.push(modDoc);
+    }
+
+    course.syllabusQuestionStats = {
+      total: 0,
+      easy: 0,
+      medium: 0,
+      hard: 0,
+      arena: 0,
+      mock: 0,
+      module: 0,
+      published: 0,
+      pendingReview: 0
+    };
+    await course.save().catch(() => {});
+    invalidateCourseCountsCache(course._id);
+
+    // 6. Delegate heavy question generation to background job worker with the newly created modules
     const job = await createAndStartSyllabusJob({
       course,
-      domainKey,
+      domainKey: effectiveDomainKey,
       courseTitle: course.title || courseTitle,
       rawText,
       parsedModules,
+      createdModules,
       tasksPerModule,
       isNewCourse
     });
@@ -840,30 +1101,19 @@ exports.uploadSyllabusPdf = async (req, res) => {
       await course.save().catch(() => {});
     }
 
-    // In serverless environments, execute synchronous module generation phase so tasks are committed immediately
-    try {
-      const { runSyllabusJob } = require('../services/syllabusBackgroundJobService');
-      await Promise.race([
-        runSyllabusJob(job._id),
-        new Promise(resolve => setTimeout(resolve, 30000))
-      ]);
-    } catch (runErr) {
-      console.warn('[uploadSyllabusPdf inline execution note]:', runErr.message);
-    }
-
-    const updatedJob = await SyllabusGenerationJob.findById(job._id);
-
     return res.json({
       success: true,
-      message: `Syllabus parsed into ${parsedModules.length} module(s). Questions and tasks generated successfully.`,
+      message: `Syllabus parsed into ${parsedModules.length} module(s). Task generation is processing in the background.`,
+      warning: domainWarning,
       data: {
         jobId: job._id,
         courseId: course._id,
         courseTitle: course.title,
-        domain: domainKey,
+        domain: effectiveDomainKey,
+        detectedTechnology: detectedTech.name,
         totalModules: parsedModules.length,
-        status: updatedJob ? updatedJob.status : 'completed',
-        progress: updatedJob ? updatedJob.progress : 100
+        status: 'generating',
+        progress: 10
       }
     });
 
@@ -887,46 +1137,7 @@ exports.getGenerationStatus = async (req, res) => {
 
     // Handle overall platform question bank stats across all courses
     if (courseId === 'overall') {
-      const [
-        interviewArenaCount,
-        mockInterviewCount,
-        testingPracticeCount,
-        testedSolutionsCount,
-        flaggedArena,
-        flaggedTask,
-        totalModulesCount,
-        totalCoursesCount
-      ] = await Promise.all([
-        InterviewQuestion.countDocuments({
-          targetFeature: { $in: ['INTERVIEW_ARENA', 'interview'] },
-          isActive: true
-        }),
-        InterviewQuestion.countDocuments({
-          targetFeature: { $in: ['MOCK_INTERVIEW', 'mock'] },
-          isActive: true
-        }),
-        DomainTask.countDocuments({
-          isActive: true
-        }),
-        DomainTask.countDocuments({
-          $or: [{ isTested: true }, { 'testingResult.passed': true }]
-        }),
-        InterviewQuestion.countDocuments({
-          verificationStatus: 'flagged'
-        }),
-        DomainTask.countDocuments({
-          verificationStatus: 'flagged'
-        }),
-        Module.countDocuments({
-          isPublished: { $ne: false }
-        }),
-        Course.countDocuments({
-          isActive: { $ne: false }
-        })
-      ]);
-
-      const flaggedQuestionsCount = flaggedArena + flaggedTask;
-      const totalQuestions = interviewArenaCount + mockInterviewCount + testingPracticeCount;
+      const stats = await getOverallPlatformQuestionStats();
 
       return res.json({
         success: true,
@@ -935,20 +1146,13 @@ exports.getGenerationStatus = async (req, res) => {
           courseTitle: 'All Courses (Catalog Overall)',
           isOverall: true,
           job: {
-            status: totalQuestions > 0 ? 'completed' : 'pending',
-            progress: totalQuestions > 0 ? 100 : 0,
-            currentStep: `Overall Question Bank across ${totalCoursesCount} Course(s) and ${totalModulesCount} Module(s).`
+            status: stats.total > 0 ? 'completed' : 'pending',
+            progress: stats.total > 0 ? 100 : 0,
+            currentStep: stats.total > 0
+              ? `Overall Question Bank across ${stats.totalCourses} Course(s) and ${stats.totalModules} Module(s).`
+              : 'No courses or questions available yet. Upload a course syllabus to get started.'
           },
-          counts: {
-            interviewArena: interviewArenaCount,
-            mockInterview: mockInterviewCount,
-            testingPractice: testingPracticeCount,
-            total: totalQuestions,
-            testedSolutions: testedSolutionsCount,
-            flagged: flaggedQuestionsCount,
-            totalModules: totalModulesCount,
-            totalCourses: totalCoursesCount
-          }
+          counts: stats
         }
       });
     }
@@ -991,23 +1195,11 @@ exports.getGenerationStatus = async (req, res) => {
       }
     }
 
-    // Fast-path for active polling: if job is generating, read atomic stats directly from job record
-    let counts;
+    // Always compute live authoritative counts from MongoDB (never return stale job counters that mismatch detailed lists)
+    const counts = await calculateCourseQuestionCounts(course._id, domainKey, true);
     if (latestJob && latestJob.status === 'generating' && latestJob.stats) {
-      const s = latestJob.stats;
-      counts = {
-        interviewArena: s.interviewArenaCount || 0,
-        mockInterview: s.mockInterviewCount || 0,
-        testingPractice: s.testingPracticeCount || 0,
-        total: s.totalQuestions || ((s.interviewArenaCount || 0) + (s.mockInterviewCount || 0) + (s.testingPracticeCount || 0)),
-        testedSolutions: s.testedCount || 0,
-        flagged: s.flaggedCount || 0,
-        totalModules: s.totalModules || (latestJob.parsedModules?.length || 4),
-        completedModules: s.completedModules || 0,
-        failedModules: s.failedModules || 0
-      };
-    } else {
-      counts = await calculateCourseQuestionCounts(course._id, domainKey);
+      counts.completedModules = latestJob.stats.completedModules || 0;
+      counts.failedModules = latestJob.stats.failedModules || 0;
     }
 
     const isConnected = mongoose.connection.readyState === 1;
@@ -1066,7 +1258,9 @@ exports.getCourseQuestions = async (req, res) => {
     const domainKey = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
 
     const queryFilter = {
-      $or: [{ courseId: course._id }, { domain: domainKey }]
+      courseId: course._id,
+      isActive: true,
+      isArchived: { $ne: true }
     };
     if (moduleId && mongoose.Types.ObjectId.isValid(moduleId)) {
       queryFilter.moduleId = moduleId;
@@ -1084,34 +1278,37 @@ exports.getCourseQuestions = async (req, res) => {
     if (!targetFeature || targetFeature === 'all' || targetFeature === 'INTERVIEW_ARENA') {
       interviewArenaList = await InterviewQuestion.find({
         ...queryFilter,
-        targetFeature: 'INTERVIEW_ARENA'
-      }).populate('moduleId', 'title order').sort({ createdAt: -1 }).limit(100);
+        targetFeature: { $in: ['INTERVIEW_ARENA', 'interview'] }
+      }).populate('moduleId', 'title order').sort({ createdAt: -1 });
     }
 
     if (!targetFeature || targetFeature === 'all' || targetFeature === 'MODULE_QUESTIONS') {
       moduleQuestionsList = await InterviewQuestion.find({
         ...queryFilter,
         targetFeature: 'MODULE_QUESTIONS'
-      }).populate('moduleId', 'title order').sort({ createdAt: -1 }).limit(100);
+      }).populate('moduleId', 'title order').sort({ createdAt: -1 });
     }
 
     if (!targetFeature || targetFeature === 'all' || targetFeature === 'MOCK_INTERVIEW') {
       mockInterviewList = await InterviewQuestion.find({
         ...queryFilter,
-        targetFeature: 'MOCK_INTERVIEW'
-      }).populate('moduleId', 'title order').sort({ createdAt: -1 }).limit(100);
+        targetFeature: { $in: ['MOCK_INTERVIEW', 'mock'] }
+      }).populate('moduleId', 'title order').sort({ createdAt: -1 });
     }
 
     if (!targetFeature || targetFeature === 'all' || targetFeature === 'TESTING_PRACTICE') {
       testingPracticeList = await DomainTask.find({
         ...queryFilter
-      }).populate('moduleId', 'title order').sort({ order: 1 }).limit(100);
+      }).populate('moduleId', 'title order').sort({ order: 1 });
     }
+
+    const counts = await calculateCourseQuestionCounts(course._id, domainKey, true);
 
     return res.json({
       success: true,
       data: {
         course: { _id: course._id, title: course.title, domain: domainKey },
+        counts,
         interviewArena: interviewArenaList,
         moduleQuestions: moduleQuestionsList,
         mockInterview: mockInterviewList,
@@ -1732,16 +1929,37 @@ exports.getFlaggedQuestions = async (req, res) => {
     const { courseId } = req.params;
     const { moduleId, topic, difficulty, questionType, flagReason, search } = req.query;
 
-    let filter = { verificationStatus: 'flagged', isActive: true };
+    let filter = {
+      isActive: true,
+      isArchived: { $ne: true },
+      $or: [{ verificationStatus: 'flagged' }, { flagged: true }]
+    };
 
     if (courseId !== 'overall') {
-      const course = await Course.findById(courseId);
-      if (course) {
-        const domainKey = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
-        filter.$or = [{ courseId: course._id }, { domain: domainKey }];
-      } else {
-        filter.courseId = courseId;
+      const course = await Course.findOne({ _id: courseId, isActive: { $ne: false } });
+      if (!course) {
+        return res.json({
+          success: true,
+          data: {
+            totalFlagged: 0,
+            questions: []
+          }
+        });
       }
+      filter.courseId = course._id;
+    } else {
+      const activeCourses = await Course.find({ isActive: { $ne: false } }).select('_id').lean();
+      const validCourseIds = activeCourses.map(c => c._id);
+      if (validCourseIds.length === 0) {
+        return res.json({
+          success: true,
+          data: {
+            totalFlagged: 0,
+            questions: []
+          }
+        });
+      }
+      filter.courseId = { $in: validCourseIds };
     }
 
     if (moduleId && mongoose.Types.ObjectId.isValid(moduleId)) {
@@ -1760,7 +1978,10 @@ exports.getFlaggedQuestions = async (req, res) => {
         .populate('courseId', 'title slug')
         .sort({ updatedAt: -1 })
         .lean(),
-      InterviewQuestion.find(filter)
+      InterviewQuestion.find({
+        ...filter,
+        targetFeature: { $in: ['INTERVIEW_ARENA', 'interview', 'MOCK_INTERVIEW', 'mock'] }
+      })
         .populate('moduleId', 'title order')
         .populate('courseId', 'title slug')
         .sort({ updatedAt: -1 })
@@ -1843,14 +2064,14 @@ exports.updateVerificationStatus = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Record not found.' });
     }
 
-    const previousStatus = doc.verificationStatus || 'verified';
-    doc.verificationStatus = status;
+    const previousStatus = doc.verificationStatus || 'pending';
+    applyAuthoritativeStatus(doc, status);
     if (status === 'flagged') {
       doc.flagReason = reason || 'Flagged manually by administrator.';
       doc.flaggedAt = new Date();
-      doc.isTested = false;
-    } else if (status === 'verified') {
+    } else if (status === 'verified' || status === 'tested') {
       doc.flagReason = '';
+      doc.approvedByAdmin = true;
     }
 
     if (!Array.isArray(doc.auditHistory)) doc.auditHistory = [];
@@ -1893,15 +2114,16 @@ exports.publishCourseQuestions = async (req, res) => {
 
     const domainKey = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Activate all verified questions for this course/domain
+    // Activate ONLY verified/tested questions strictly for this course (never publish unverified)
+    const now = new Date();
     const qRes = await InterviewQuestion.updateMany(
-      { $or: [{ courseId: course._id }, { domain: domainKey }], verificationStatus: { $ne: 'flagged' } },
-      { $set: { isActive: true } }
+      { courseId: course._id, verificationStatus: { $in: ['tested', 'verified'] }, flagged: { $ne: true } },
+      { $set: { isActive: true, isPublished: true, publishedAt: now } }
     );
 
     const tRes = await DomainTask.updateMany(
-      { $or: [{ courseId: course._id }, { domain: domainKey }], verificationStatus: { $ne: 'flagged' } },
-      { $set: { isActive: true, isEnabled: true } }
+      { courseId: course._id, verificationStatus: { $in: ['tested', 'verified'] }, flagged: { $ne: true } },
+      { $set: { isActive: true, isEnabled: true, isPublished: true, publishedAt: now } }
     );
 
     return res.json({
@@ -1999,6 +2221,205 @@ exports.triggerGenerateAllDomains = async (req, res) => {
     });
   } catch (err) {
     console.error('triggerGenerateAllDomains error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────
+// 21. GET /api/admin/syllabus/orphaned-questions
+// Inspect orphaned questions that do not belong to any active course
+// ─────────────────────────────────────────────────────────
+exports.getOrphanedQuestions = async (req, res) => {
+  try {
+    const activeCourses = await Course.find({ isActive: { $ne: false } }).select('_id title slug domain').lean();
+    const validCourseIds = activeCourses.map(c => c._id);
+
+    const orphanedQuery = {
+      $or: [
+        { courseId: { $nin: validCourseIds } },
+        { courseId: null },
+        { courseId: { $exists: false } }
+      ]
+    };
+
+    const [orphanedIQ, orphanedDT, formerJobs] = await Promise.all([
+      InterviewQuestion.find(orphanedQuery).select('_id title domain targetFeature courseId createdAt verificationStatus').lean(),
+      DomainTask.find(orphanedQuery).select('_id title domain taskType courseId createdAt verificationStatus').lean(),
+      SyllabusGenerationJob.find({}).select('courseId courseTitle domain createdAt status').lean()
+    ]);
+
+    const jobTitleMap = new Map();
+    formerJobs.forEach(j => {
+      if (j.courseId) {
+        jobTitleMap.set(String(j.courseId), j.courseTitle || j.domain || 'Deleted Course');
+      }
+    });
+
+    // Group orphaned items by former courseId
+    const groupsMap = new Map();
+    const processItem = (item, type) => {
+      const cIdStr = item.courseId ? String(item.courseId) : 'unknown';
+      const formerTitle = jobTitleMap.get(cIdStr) || item.domain || 'Unknown Previous Course';
+      if (!groupsMap.has(cIdStr)) {
+        groupsMap.set(cIdStr, {
+          formerCourseId: cIdStr,
+          formerCourseTitle: formerTitle,
+          domain: item.domain || 'general',
+          interviewArenaCount: 0,
+          mockInterviewCount: 0,
+          testingPracticeCount: 0,
+          total: 0,
+          items: []
+        });
+      }
+      const g = groupsMap.get(cIdStr);
+      g.total += 1;
+      if (type === 'iq') {
+        if (item.targetFeature === 'MOCK_INTERVIEW') g.mockInterviewCount += 1;
+        else g.interviewArenaCount += 1;
+      } else {
+        g.testingPracticeCount += 1;
+      }
+      if (g.items.length < 50) {
+        g.items.push({
+          _id: item._id,
+          title: item.title,
+          type: type === 'iq' ? item.targetFeature : 'TESTING_PRACTICE',
+          verificationStatus: item.verificationStatus,
+          createdAt: item.createdAt
+        });
+      }
+    };
+
+    orphanedIQ.forEach(q => processItem(q, 'iq'));
+    orphanedDT.forEach(t => processItem(t, 'dt'));
+
+    const groups = Array.from(groupsMap.values());
+    const totalOrphaned = orphanedIQ.length + orphanedDT.length;
+
+    return res.json({
+      success: true,
+      data: {
+        totalOrphaned,
+        orphanedInterviewQuestions: orphanedIQ.length,
+        orphanedTasks: orphanedDT.length,
+        groups,
+        availableActiveCourses: activeCourses.map(c => ({ _id: c._id, title: c.title, domain: c.domain }))
+      }
+    });
+  } catch (err) {
+    console.error('getOrphanedQuestions error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────
+// 22. POST /api/admin/syllabus/orphaned-questions/recover
+// Re-assign orphaned questions to an active course
+// ─────────────────────────────────────────────────────────
+exports.recoverOrphanedQuestions = async (req, res) => {
+  try {
+    const { targetCourseId, fromCourseId, questionIds } = req.body;
+
+    if (!targetCourseId || !mongoose.Types.ObjectId.isValid(targetCourseId)) {
+      return res.status(400).json({ success: false, message: 'Valid targetCourseId is required.' });
+    }
+
+    const targetCourse = await Course.findOne({ _id: targetCourseId, isActive: { $ne: false } });
+    if (!targetCourse) {
+      return res.status(404).json({ success: false, message: 'Target active course not found.' });
+    }
+
+    let filter = {};
+    if (questionIds && Array.isArray(questionIds) && questionIds.length > 0) {
+      filter._id = { $in: questionIds };
+    } else if (fromCourseId) {
+      filter.courseId = fromCourseId === 'unknown' ? null : fromCourseId;
+    } else {
+      return res.status(400).json({ success: false, message: 'Must specify questionIds or fromCourseId to recover.' });
+    }
+
+    const domainKey = targetCourse.slug || targetCourse.domain || 'general';
+
+    const [iqUpdate, dtUpdate] = await Promise.all([
+      InterviewQuestion.updateMany(filter, {
+        $set: {
+          courseId: targetCourse._id,
+          domain: domainKey,
+          isActive: true
+        }
+      }),
+      DomainTask.updateMany(filter, {
+        $set: {
+          courseId: targetCourse._id,
+          domain: domainKey,
+          isActive: true
+        }
+      })
+    ]);
+
+    const updatedTotal = (iqUpdate.modifiedCount || 0) + (dtUpdate.modifiedCount || 0);
+    const newStats = await calculateCourseQuestionCounts(targetCourse._id, domainKey);
+
+    return res.json({
+      success: true,
+      message: `Successfully recovered and assigned ${updatedTotal} questions to "${targetCourse.title}".`,
+      data: {
+        recoveredCount: updatedTotal,
+        targetCourseId: targetCourse._id,
+        counts: newStats
+      }
+    });
+  } catch (err) {
+    console.error('recoverOrphanedQuestions error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────
+// 23. DELETE /api/admin/syllabus/orphaned-questions/purge
+// Permanently clean up orphaned questions that have no matching active course
+// ─────────────────────────────────────────────────────────
+exports.purgeOrphanedQuestions = async (req, res) => {
+  try {
+    const { fromCourseId } = req.body || {};
+    const activeCourses = await Course.find({ isActive: { $ne: false } }).select('_id').lean();
+    const validCourseIds = activeCourses.map(c => c._id);
+
+    let filter = {
+      $or: [
+        { courseId: { $nin: validCourseIds } },
+        { courseId: null },
+        { courseId: { $exists: false } }
+      ]
+    };
+
+    if (fromCourseId) {
+      if (fromCourseId === 'unknown') {
+        filter = { $or: [{ courseId: null }, { courseId: { $exists: false } }] };
+      } else if (mongoose.Types.ObjectId.isValid(fromCourseId)) {
+        filter = { courseId: new mongoose.Types.ObjectId(fromCourseId) };
+      }
+    }
+
+    const [iqResult, dtResult] = await Promise.all([
+      InterviewQuestion.deleteMany(filter),
+      DomainTask.deleteMany(filter)
+    ]);
+
+    const deletedTotal = (iqResult.deletedCount || 0) + (dtResult.deletedCount || 0);
+    const overallStats = await getOverallPlatformQuestionStats();
+
+    return res.json({
+      success: true,
+      message: `Successfully purged ${deletedTotal} orphaned records from database.`,
+      data: {
+        deletedCount: deletedTotal,
+        stats: overallStats
+      }
+    });
+  } catch (err) {
+    console.error('purgeOrphanedQuestions error:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };

@@ -232,8 +232,47 @@ const interviewQuestionSchema = new mongoose.Schema({
   },
   generationStatus: {
     type: String,
-    enum: ['pending_review', 'approved', 'published', 'flagged'],
-    default: 'pending_review',
+    enum: ['pending_review', 'approved', 'published', 'flagged', 'ready', 'Ready', 'generating', 'Generating', 'validating', 'Validating', 'failed', 'Failed', 'needs_review', 'Needs Review', 'Pending', 'pending', 'Extracting', 'extracting'],
+    default: 'approved',
+    index: true
+  },
+  status: {
+    type: String,
+    enum: ['Ready', 'ready', 'Generating', 'generating', 'Validating', 'validating', 'Failed', 'failed', 'Needs Review', 'needs_review', 'pending_review', 'approved', 'published', 'flagged', 'Pending', 'pending', 'Extracting', 'extracting'],
+    default: 'Ready',
+    index: true
+  },
+  isArchived: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  subtitle: {
+    type: String,
+    default: ''
+  },
+  questionCategory: {
+    type: String,
+    enum: ['CODING', 'NON_CODING', 'DATABASE_QUERY'],
+    default: 'CODING',
+    index: true
+  },
+  practiceDatabase: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
+  },
+  isPublished: {
+    type: Boolean,
+    default: true,
+    index: true
+  },
+  approvedByAdmin: {
+    type: Boolean,
+    default: false
+  },
+  flagged: {
+    type: Boolean,
+    default: false,
     index: true
   },
   testBatteryResults: {
@@ -271,8 +310,8 @@ const interviewQuestionSchema = new mongoose.Schema({
   },
   verificationStatus: {
     type: String,
-    enum: ['verified', 'tested', 'flagged', 'pending'],
-    default: 'verified',
+    enum: ['verified', 'tested', 'flagged', 'pending', 'ready', 'Ready', 'needs_review', 'Needs Review', 'validating', 'failed'],
+    default: 'pending',
     index: true
   },
   flagReason: {

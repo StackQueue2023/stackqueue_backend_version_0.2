@@ -117,89 +117,80 @@ async function findNextUnansweredQuestion(studentId, currentQuestion) {
   }
 }
 
-// Helper to dynamically discover unique deduplicated domains from Course, Module, and InterviewQuestion
-async function fetchDynamicDomains() {
-  const [courses, moduleDomains, questionDomains] = await Promise.all([
-    Course.find({ isPublished: { $ne: false } }, 'title domain slug category _id').lean(),
-    Module.distinct('domain'),
-    InterviewQuestion.distinct('domain')
-  ]);
+// Helper to dynamically discover active courses assigned to the student (never invent unassigned cards)
+async function fetchDynamicDomains(reqUser = null) {
+  let courseFilter = { isActive: { $ne: false }, isPublished: { $ne: false } };
 
-  const domainMap = new Map();
-
-  const getOrCreateEntry = (normKey, candidateLabel, courseDoc = null, category = 'General') => {
-    if (!normKey) return null;
-    if (!domainMap.has(normKey)) {
-      domainMap.set(normKey, {
-        key: normKey,
-        label: candidateLabel || formatDomainLabel(normKey),
-        courseId: courseDoc?._id || null,
-        category: category || 'General',
-        arenaQuestionsCount: 0,
-        mockQuestionsCount: 0,
-        moduleQuestionsCount: 0,
-        aliases: new Set([normKey])
-      });
+  if (reqUser && reqUser.role === 'student') {
+    const profile = await StudentProfile.findOne({ userId: reqUser._id }).lean();
+    const assignedIds = [];
+    if (profile) {
+      if (profile.enrolledCourseId) assignedIds.push(profile.enrolledCourseId);
+      if (profile.courseId) assignedIds.push(profile.courseId);
+      if (Array.isArray(profile.enrolledCourses)) {
+        profile.enrolledCourses.forEach(c => assignedIds.push(c?.courseId || c));
+      }
+      if (Array.isArray(profile.previousCourses)) {
+        profile.previousCourses.forEach(p => { if (p?.courseId) assignedIds.push(p.courseId); });
+      }
     }
-    const entry = domainMap.get(normKey);
-    if (courseDoc && !entry.courseId) {
-      entry.courseId = courseDoc._id;
-      if (courseDoc.title) entry.label = courseDoc.title;
-      if (courseDoc.category) entry.category = courseDoc.category;
+    const uniqueAssignedIds = Array.from(new Set(assignedIds.filter(Boolean).map(String)));
+    if (uniqueAssignedIds.length === 0) {
+      return [];
     }
-    return entry;
-  };
+    courseFilter._id = { $in: uniqueAssignedIds };
+  }
 
-  // 1. Populate from configured courses using slug or title (NOT c.domain which is the domain category)
-  courses.forEach(c => {
-    const normKey = normalizeDomainKey(c.slug) || normalizeDomainKey(c.title);
-    if (!normKey) return;
-    const entry = getOrCreateEntry(normKey, c.title, c, c.category);
-    if (c.slug) entry.aliases.add(c.slug.toLowerCase().trim());
-    if (c.title) entry.aliases.add(c.title.toLowerCase().trim());
-  });
+  const courses = await Course.find(courseFilter, 'title domain slug category _id').lean();
+  if (!courses || courses.length === 0) return [];
 
-  // 2. Populate from distinct module and question domains
-  const allRawDomains = Array.from(new Set([...moduleDomains, ...questionDomains])).filter(Boolean);
-  allRawDomains.forEach(raw => {
-    const normKey = normalizeDomainKey(raw);
-    if (!normKey) return;
-    const entry = getOrCreateEntry(normKey, formatDomainLabel(normKey, raw));
-    entry.aliases.add(raw.toLowerCase().trim());
-  });
-
-  // 3. Aggregate questions and merge counts into canonical domains
+  const courseIds = courses.map(c => c._id);
   const qStats = await InterviewQuestion.aggregate([
     {
+      $match: {
+        courseId: { $in: courseIds },
+        isActive: true,
+        isArchived: { $ne: true },
+        isDeleted: { $ne: true },
+        isPublished: { $ne: false },
+        isDailyOnly: { $ne: true }
+      }
+    },
+    {
       $group: {
-        _id: { domain: '$domain', targetFeature: '$targetFeature' },
+        _id: { courseId: '$courseId', targetFeature: '$targetFeature' },
         count: { $sum: 1 }
       }
     }
   ]);
 
+  const countsByCourse = new Map();
   qStats.forEach(stat => {
-    const rawDom = stat._id.domain || '';
-    const normKey = normalizeDomainKey(rawDom);
+    const cId = String(stat._id.courseId);
     const feature = stat._id.targetFeature || 'INTERVIEW_ARENA';
-
-    if (domainMap.has(normKey)) {
-      const item = domainMap.get(normKey);
-      if (feature === 'INTERVIEW_ARENA') {
-        item.arenaQuestionsCount += stat.count;
-      } else if (feature === 'MOCK_INTERVIEW') {
-        item.mockQuestionsCount += stat.count;
-      } else if (feature === 'MODULE_QUESTIONS' || feature === 'MODULE') {
-        item.moduleQuestionsCount += stat.count;
-      }
+    if (!countsByCourse.has(cId)) {
+      countsByCourse.set(cId, { arena: 0, mock: 0, module: 0 });
     }
+    const bucket = countsByCourse.get(cId);
+    if (feature === 'INTERVIEW_ARENA') bucket.arena += stat.count;
+    else if (feature === 'MOCK_INTERVIEW') bucket.mock += stat.count;
+    else if (feature === 'MODULE_QUESTIONS' || feature === 'MODULE') bucket.module += stat.count;
   });
 
-  return Array.from(domainMap.values()).map(d => {
-    const config = getDomainCompilerConfig(d.key);
+  return courses.map(c => {
+    const cId = String(c._id);
+    const normKey = normalizeDomainKey(c.domain) || normalizeDomainKey(c.title) || normalizeDomainKey(c.slug) || cId;
+    const bucket = countsByCourse.get(cId) || { arena: 0, mock: 0, module: 0 };
+    const config = getDomainCompilerConfig(normKey);
     return {
-      ...d,
-      aliases: Array.from(d.aliases),
+      key: normKey,
+      label: c.title,
+      domainLabel: c.domain || c.title,
+      courseId: c._id,
+      category: c.domain || c.category || 'General',
+      arenaQuestionsCount: bucket.arena,
+      mockQuestionsCount: bucket.mock,
+      moduleQuestionsCount: bucket.module,
       defaultLanguage: config.defaultLanguage,
       allowedLanguages: config.allowedLanguages,
       compilers: config.compilers
@@ -224,7 +215,7 @@ async function getOrCreateProgress(studentId) {
 // GET /api/interview/domains
 exports.getAvailableDomains = async (req, res) => {
   try {
-    const domains = await fetchDynamicDomains();
+    const domains = await fetchDynamicDomains(req.user);
     let studentDomain = null;
     let enrolledCourse = null;
 
@@ -287,25 +278,32 @@ exports.selectStudentDomain = async (req, res) => {
 // GET /api/interview/questions
 exports.getQuestions = async (req, res) => {
   try {
-    let { level, difficulty, category, domain, search } = req.query;
+    let { level, difficulty, category, domain, courseId, search } = req.query;
 
     let activeDomain = domain && domain !== 'all' ? domain.toLowerCase().trim() : null;
+    const availableDomains = await fetchDynamicDomains(req.user);
 
-    // If no domain provided, check student profile
-    if (!activeDomain && req.user) {
+    // Resolve courseId from query or matching available domain
+    let activeCourseId = courseId && courseId !== 'all' ? courseId : null;
+    if (!activeCourseId && activeDomain) {
+      const matched = availableDomains.find(d => d.key === activeDomain || normalizeDomainKey(d.label) === normalizeDomainKey(activeDomain));
+      if (matched?.courseId) activeCourseId = matched.courseId;
+    }
+
+    // If no domain/courseId provided, use student's first assigned course/domain
+    if (!activeCourseId && !activeDomain && req.user) {
       const profile = await StudentProfile.findOne({ userId: req.user._id }).populate('enrolledCourseId');
-      if (profile?.domain) {
-        activeDomain = profile.domain.toLowerCase().trim();
-      } else if (profile?.enrolledCourseId) {
+      if (profile?.enrolledCourseId) {
         const c = profile.enrolledCourseId;
-        activeDomain = normalizeDomainKey(c.slug) || normalizeDomainKey(c.title) || normalizeDomainKey(c.domain);
+        activeCourseId = c._id;
+        activeDomain = normalizeDomainKey(c.slug) || normalizeDomainKey(c.title);
+      } else if (availableDomains.length > 0) {
+        activeCourseId = availableDomains[0].courseId;
+        activeDomain = availableDomains[0].key;
       }
     }
 
-    const availableDomains = await fetchDynamicDomains();
-
-    // If still no domain, tell frontend to prompt the user to choose
-    if (!activeDomain) {
+    if (!activeCourseId && !activeDomain) {
       return res.json({
         success: true,
         needsDomainSelection: true,
@@ -313,19 +311,24 @@ exports.getQuestions = async (req, res) => {
         domain: null,
         data: [],
         totalQuestions: 0,
-        message: 'Please select a domain to explore Interview Arena challenges.'
+        message: 'No active courses assigned yet.'
       });
     }
 
-    const domainQuery = buildDomainQuery(activeDomain);
-
-    // STRICT DOMAIN ISOLATION & TRACK FILTERING
+    // STRICT COURSE & TRACK FILTERING
     const filter = {
       isActive: true,
+      isArchived: { $ne: true },
+      isDeleted: { $ne: true },
+      isPublished: { $ne: false },
       isDailyOnly: { $ne: true },
-      targetFeature: 'INTERVIEW_ARENA',
-      domain: domainQuery
+      targetFeature: 'INTERVIEW_ARENA'
     };
+    if (activeCourseId) {
+      filter.courseId = activeCourseId;
+    } else if (activeDomain) {
+      filter.domain = buildDomainQuery(activeDomain);
+    }
 
     if (level) filter.level = Number(level);
     if (difficulty) filter.difficulty = difficulty;

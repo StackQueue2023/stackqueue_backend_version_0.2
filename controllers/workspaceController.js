@@ -85,3 +85,52 @@ exports.getCourseEnvironmentConfig = async (req, res) => {
     return res.status(500).json({ success: false, message: 'Failed to fetch course environment config' });
   }
 };
+
+/**
+ * PUT /api/workspace/config/:courseId
+ * Admin-only: Configure course workspace type, enabled tools, validation strategy, and rubrics dynamically
+ */
+exports.upsertCourseEnvironmentConfig = async (req, res) => {
+  try {
+    const { courseId } = req.params;
+    const {
+      courseSlug,
+      courseTitle,
+      category,
+      categoryLabel,
+      classification,
+      environmentType,
+      environmentName,
+      workspaceTools,
+      validationStrategy,
+      evaluationCriteria,
+      isActive
+    } = req.body;
+
+    const updated = await CourseEnvironmentConfig.findOneAndUpdate(
+      { courseId },
+      {
+        $set: {
+          courseId,
+          ...(courseSlug !== undefined && { courseSlug }),
+          ...(courseTitle !== undefined && { courseTitle }),
+          ...(category !== undefined && { category }),
+          ...(categoryLabel !== undefined && { categoryLabel }),
+          ...(classification !== undefined && { classification }),
+          ...(environmentType !== undefined && { environmentType }),
+          ...(environmentName !== undefined && { environmentName }),
+          ...(Array.isArray(workspaceTools) && { workspaceTools }),
+          ...(validationStrategy !== undefined && { validationStrategy }),
+          ...(Array.isArray(evaluationCriteria) && { evaluationCriteria }),
+          ...(isActive !== undefined && { isActive })
+        }
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    return res.json({ success: true, config: updated });
+  } catch (err) {
+    console.error('Error updating environment config:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update course environment config' });
+  }
+};

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const ErrorLog = require('../models/ErrorLog');
 const { captureError, captureFrontendError } = require('../services/errorAlertService');
 
@@ -5,12 +6,24 @@ const { captureError, captureFrontendError } = require('../services/errorAlertSe
  * Get Paginated Error Logs with Filters & Aggregated Summary
  */
 exports.getErrorLogs = async (req, res) => {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({
+      success: false,
+      message: 'Database is currently reconnecting. Error logs will be visible once connected.',
+      data: {
+        errorLogs: [],
+        pagination: { total: 0, page: 1, limit: 20, totalPages: 0 },
+        summary: { totalErrors: 0, criticalErrors: 0, highErrors: 0, pendingAlerts: 0, resolvedErrors: 0 }
+      }
+    });
+  }
+
   try {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 20;
     const skip = (page - 1) * limit;
 
-    const { severity, service, isResolved, search } = req.query;
+    const { severity, service, isResolved, search, role, page: pageFilter, errorType, startDate, endDate } = req.query;
 
     const filter = {};
 
@@ -20,6 +33,42 @@ exports.getErrorLogs = async (req, res) => {
 
     if (service && service !== 'ALL') {
       filter.service = { $regex: service, $options: 'i' };
+    }
+
+    if (role && role !== 'ALL') {
+      filter.userRole = role.toLowerCase();
+    }
+
+    if (pageFilter && pageFilter.trim() && pageFilter !== 'ALL') {
+      const pf = pageFilter.trim();
+      filter.$and = filter.$and || [];
+      filter.$and.push({
+        $or: [
+          { pageName: { $regex: pf, $options: 'i' } },
+          { endpoint: { $regex: pf, $options: 'i' } }
+        ]
+      });
+    }
+
+    if (errorType && errorType.trim() && errorType !== 'ALL') {
+      const et = errorType.trim();
+      filter.$and = filter.$and || [];
+      filter.$and.push({
+        $or: [
+          { errorCategory: { $regex: et, $options: 'i' } },
+          { errorType: { $regex: et, $options: 'i' } }
+        ]
+      });
+    }
+
+    if (startDate || endDate) {
+      filter.lastOccurredAt = {};
+      if (startDate) filter.lastOccurredAt.$gte = new Date(startDate);
+      if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        filter.lastOccurredAt.$lte = end;
+      }
     }
 
     if (isResolved !== undefined && isResolved !== '' && isResolved !== 'ALL') {
@@ -32,6 +81,7 @@ exports.getErrorLogs = async (req, res) => {
         { errorId: { $regex: q, $options: 'i' } },
         { message: { $regex: q, $options: 'i' } },
         { endpoint: { $regex: q, $options: 'i' } },
+        { pageName: { $regex: q, $options: 'i' } },
         { service: { $regex: q, $options: 'i' } },
         { fileName: { $regex: q, $options: 'i' } }
       ];
@@ -48,13 +98,18 @@ exports.getErrorLogs = async (req, res) => {
     ]);
 
     // Calculate overall telemetry summary
-    const [totalErrors, criticalErrors, highErrors, pendingAlerts, resolvedErrors] = await Promise.all([
+    const [totalErrors, criticalErrors, highErrors, pendingAlerts, resolvedErrors, autoRecoveredCount, affectedPagesList] = await Promise.all([
       ErrorLog.countDocuments(),
       ErrorLog.countDocuments({ severity: 'CRITICAL', isResolved: false }),
       ErrorLog.countDocuments({ severity: 'HIGH', isResolved: false }),
       ErrorLog.countDocuments({ alertStatus: { $in: ['PENDING', 'FAILED'] } }),
-      ErrorLog.countDocuments({ isResolved: true })
+      ErrorLog.countDocuments({ isResolved: true }),
+      ErrorLog.countDocuments({ resolutionLevel: 'LEVEL_1_RECOVERED' }),
+      ErrorLog.distinct('pageName', { pageName: { $nin: ['', null] } })
     ]);
+
+    const unresolvedErrors = Math.max(0, totalErrors - resolvedErrors);
+    const recoverySuccessRate = totalErrors > 0 ? Math.round((resolvedErrors / totalErrors) * 100) : 100;
 
     res.json({
       success: true,
@@ -71,7 +126,12 @@ exports.getErrorLogs = async (req, res) => {
           criticalErrors,
           highErrors,
           pendingAlerts,
-          resolvedErrors
+          resolvedErrors,
+          unresolvedErrors,
+          autoRecoveredCount,
+          recoverySuccessRate,
+          affectedPagesCount: affectedPagesList.length,
+          affectedPages: affectedPagesList.slice(0, 20)
         }
       }
     });
@@ -85,6 +145,9 @@ exports.getErrorLogs = async (req, res) => {
  * Get Specific Error Log by ID
  */
 exports.getErrorLogById = async (req, res) => {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({ success: false, message: 'Database is currently reconnecting.' });
+  }
   try {
     const { id } = req.params;
     let log = null;
@@ -113,6 +176,9 @@ exports.getErrorLogById = async (req, res) => {
  * Mark Error Log as Resolved
  */
 exports.resolveErrorLog = async (req, res) => {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({ success: false, message: 'Database is currently reconnecting.' });
+  }
   try {
     const { id } = req.params;
     const { resolutionNotes } = req.body;

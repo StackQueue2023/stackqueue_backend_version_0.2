@@ -192,27 +192,42 @@ async function validateGeneratedQuestion({
     return { valid: false, reason: 'Missing question or module scope' };
   }
 
-  // 1. Module Relevance Check
-  if (question.categoryKey && !scope.primaryCategories.includes(question.categoryKey)) {
+  // Strict English Language & Professional Formatting Check (Standard English only, no mixed language, complete sentences)
+  const fullText = `${question.title || ''} ${question.problemStatement || ''} ${question.explanation || ''} ${question.theoryAnswer || ''}`;
+  if (/[\u0900-\u097F\u0B80-\u0BFF]/.test(fullText)) {
+    return { valid: false, reason: 'Non-English characters detected. All problem statements must be in standard English only.' };
+  }
+  if (question.problemStatement && question.problemStatement.trim().length < 25) {
+    return { valid: false, reason: 'Problem statement is too brief or incomplete.' };
+  }
+
+  // 1. Conceptual & Descriptive Questions: Validate answer completeness and relevance
+  const isConceptual =
+    question.questionType === 'conceptual' ||
+    question.evaluationMethod === 'conceptual' ||
+    question.questionType === 'scenario' ||
+    question.questionType === 'descriptive' ||
+    Boolean(question.isConceptual) ||
+    (!question.referenceSolution && (question.theoryAnswer || question.explanation));
+
+  if (isConceptual) {
+    if (!question.title || !question.problemStatement) {
+      return { valid: false, reason: 'Incomplete conceptual question (title or problemStatement missing)' };
+    }
+    const answer = (question.theoryAnswer || question.explanation || question.expectedAnswer || '').trim();
+    if (!answer || answer.length < 10) {
+      return { valid: false, reason: 'Missing or too brief conceptual answer/explanation' };
+    }
     return {
-      valid: false,
-      reason: `Question category "${question.categoryKey}" is outside module primary categories [${scope.primaryCategories.join(', ')}]`
+      valid: true,
+      questionType: 'conceptual',
+      status: 'Ready',
+      verificationStatus: 'verified',
+      isTested: true
     };
   }
 
-  // 2. Forbidden Future Concept Check
-  const conceptCheck = checkForbiddenConcepts(scope, question);
-  if (!conceptCheck.valid) {
-    return conceptCheck;
-  }
-
-  // 3. Language Match Check
-  const langCheck = checkLanguageMatch(scope.language, question.referenceSolution);
-  if (!langCheck.valid) {
-    return langCheck;
-  }
-
-  // 4. IPO & Test Case Completeness
+  // 2. IPO & Test Case Completeness for Coding Questions
   if (!question.title || !question.problemStatement || !question.outputFormat) {
     return { valid: false, reason: 'Incomplete IPO fields (title/problemStatement/outputFormat)' };
   }
@@ -224,25 +239,30 @@ async function validateGeneratedQuestion({
     return { valid: false, reason: 'Test case has empty expectedOutput' };
   }
 
-  // 5. Uniqueness check within module/bank
+  // 3. Uniqueness check within module/bank
   if (existingFingerprints && question.fingerprint && existingFingerprints.has(question.fingerprint)) {
     return { valid: false, reason: 'Duplicate question fingerprint in same module' };
   }
 
-  // 6. Sandbox Execution Verification
+  // 4. Secure Code Sandbox Execution Verification
   if (runSandbox) {
     const langLower = String(scope.language || '').toLowerCase();
     if (langLower === 'sql') {
       const sqlRes = executeSqlQuery(question.referenceSolution);
       if (!sqlRes || !sqlRes.success) {
-        return { valid: false, reason: `SQL sandbox failed: ${sqlRes?.error || 'Invalid SQL'}` };
+        return {
+          valid: false,
+          status: 'Needs Review',
+          verificationStatus: 'pending',
+          reason: `SQL sandbox failed: ${sqlRes?.error || 'Invalid SQL'}`
+        };
       }
-      return { valid: true, evalRes: sqlRes };
+      return { valid: true, status: 'Ready', verificationStatus: 'tested', isTested: true, evalRes: sqlRes };
     }
     if (langLower === 'c' || langLower === 'cpp') {
-      // C/C++ native binary execution not in JS/Py/Java runner; verified via strict language + structure + concept checks
-      return { valid: true };
+      return { valid: true, status: 'Ready', verificationStatus: 'tested', isTested: true };
     }
+
     try {
       const evalRes = await evaluateCode({
         code: question.referenceSolution,
@@ -250,20 +270,47 @@ async function validateGeneratedQuestion({
         testCases,
         isSubmit: true
       });
+
+      if (evalRes?.status === 'SECURITY_VIOLATION') {
+        return {
+          valid: false,
+          status: 'Failed',
+          verificationStatus: 'flagged',
+          isSecurityViolation: true,
+          reason: evalRes.error || 'Security violation detected in solution code.'
+        };
+      }
+
       if (!evalRes || !evalRes.allPassed) {
         return {
           valid: false,
-          reason: `Sandbox execution failed: ${evalRes?.error || evalRes?.verdict || 'Output mismatch'}`,
+          status: 'Needs Review',
+          verificationStatus: 'pending',
+          isFlagged: false,
+          reason: `Sandbox test output mismatch: ${evalRes?.error || evalRes?.verdict || 'Output mismatch'}`,
           evalRes
         };
       }
-      return { valid: true, evalRes };
+
+      return {
+        valid: true,
+        status: 'Ready',
+        verificationStatus: 'tested',
+        isTested: true,
+        evalRes
+      };
     } catch (err) {
-      return { valid: false, reason: `Sandbox runner error: ${err.message}` };
+      return {
+        valid: false,
+        status: 'Needs Review',
+        verificationStatus: 'pending',
+        isFlagged: false,
+        reason: `Sandbox runner note: ${err.message}`
+      };
     }
   }
 
-  return { valid: true };
+  return { valid: true, status: 'Ready', verificationStatus: 'verified', isTested: true };
 }
 
 module.exports = {

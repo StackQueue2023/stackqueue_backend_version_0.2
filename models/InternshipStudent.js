@@ -19,9 +19,24 @@ const internshipStudentSchema = new mongoose.Schema({
     uppercase: true,
     trim: true
   },
+  batchName: {
+    type: String,
+    default: '',
+    trim: true
+  },
   courseName: {
     type: String,
     required: true,
+    trim: true
+  },
+  courseId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Course',
+    default: null
+  },
+  internshipDomain: {
+    type: String,
+    default: '',
     trim: true
   },
   studentName: {
@@ -52,6 +67,56 @@ const internshipStudentSchema = new mongoose.Schema({
     trim: true
   },
   department: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  academicYear: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  academicDegree: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  registerNumber: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  photo: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  internshipStartDate: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  internshipEndDate: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  preferredTimings: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  internshipMode: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  paymentScreenshot: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  sheetTimestamp: {
     type: String,
     default: '',
     trim: true

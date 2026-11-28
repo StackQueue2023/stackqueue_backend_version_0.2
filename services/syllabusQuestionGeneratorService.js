@@ -287,12 +287,14 @@ async function generateInterviewArenaBatch({ course, mod, topics, domainKey, sco
         questionBankType: 'INTERVIEW_ARENA',
         questionType: ['coding', 'conceptual', 'scenario', 'behavioral'].includes(content.questionType) ? content.questionType : 'coding',
         verificationStatus: validation.valid ? 'tested' : 'flagged',
-        isTested: validation.valid,
+        isTested: Boolean(validation.valid),
         referenceSolution: content.referenceSolution,
         testingSolution: content.referenceSolution,
         explanation,
+        flagged: !validation.valid,
+        flagReason: validation.valid ? '' : (validation.reason || 'Verification test cases failed'),
         tags: [domainKey, 'interview-arena', topic.toLowerCase().replace(/[^a-z0-9]/g, '-'), diff.toLowerCase()],
-        isActive: true,
+        isActive: Boolean(validation.valid),
         isDailyOnly: false
       };
 
@@ -428,14 +430,16 @@ async function generateMockInterviewBatch({ course, mod, topics, domainKey, scop
         targetFeature: 'MOCK_INTERVIEW',
         questionBankType: 'MOCK_INTERVIEW',
         verificationStatus: validation.valid ? 'tested' : 'flagged',
-        isTested: validation.valid,
+        isTested: Boolean(validation.valid),
         referenceSolution: content.referenceSolution,
         testingSolution: content.referenceSolution,
         explanation,
+        flagged: !validation.valid,
+        flagReason: validation.valid ? '' : (validation.reason || 'Verification test cases failed'),
         keyConcepts: [topic.toLowerCase(), ...mType.keyConcepts],
         evaluationCriteria: `Candidate response must demonstrate ${topic} in ${mod.title}.`,
         tags: [domainKey, 'mock-interview', topic.toLowerCase().replace(/[^a-z0-9]/g, '-')],
-        isActive: true,
+        isActive: Boolean(validation.valid),
         isDailyOnly: false
       };
 
@@ -560,10 +564,12 @@ async function generateTestingPracticeBatch({ course, mod, topics, domainKey, sc
       points: diff === 'Easy' ? 10 : diff === 'Medium' ? 20 : 30,
       order: (tIdx * 2) + 1,
       isEnabled: true,
-      isActive: true,
+      isActive: Boolean(validation.valid),
       targetFeature: 'TESTING_PRACTICE',
       verificationStatus,
       isTested,
+      flagged: !validation.valid,
+      flagReason: validation.valid ? '' : (validation.reason || 'Validation mismatch'),
       testingResult
     };
 

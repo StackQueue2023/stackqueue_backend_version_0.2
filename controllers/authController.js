@@ -371,8 +371,16 @@ exports.getMe = async (req, res) => {
     }
 
     let profile = null;
+    let hasActiveInternship = false;
     if (user.role === 'student') {
       profile = await StudentProfile.findOne({ userId: user._id }).populate('collegeId batchId enrolledCourseId assignedTutorId');
+      const StudentInternship = require('../models/StudentInternship');
+      const InternshipStudent = require('../models/InternshipStudent');
+      const [siCount, isCount] = await Promise.all([
+        StudentInternship.countDocuments({ studentId: user._id, status: { $in: ['active', 'in_progress', 'enrolled'] } }),
+        InternshipStudent.countDocuments({ $or: [{ userId: user._id }, { email: user.email }], status: { $nin: ['inactive', 'cancelled'] } })
+      ]);
+      hasActiveInternship = (siCount + isCount) > 0;
     } else if (user.role === 'trainer' || user.role === 'tutor') {
       profile = await TrainerProfile.findOne({ userId: user._id }).populate('assignedColleges assignedBatches');
     }
@@ -387,6 +395,7 @@ exports.getMe = async (req, res) => {
         email: user.email,
         role: user.role,
         studentCategory: user.studentCategory || profile?.studentCategory || 'REGULAR',
+        hasActiveInternship,
         avatar: user.avatar,
         phone: user.phone || ''
       },

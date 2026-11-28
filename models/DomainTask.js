@@ -141,16 +141,155 @@ const domainTaskSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  subtitle: {
+    type: String,
+    default: ''
+  },
+  questionCategory: {
+    type: String,
+    enum: ['CODING', 'NON_CODING', 'DATABASE_QUERY'],
+    default: 'CODING',
+    index: true
+  },
   evaluationMethod: {
     type: String,
-    enum: ['coding', 'preview', 'query', 'scenario', 'conceptual'],
+    enum: ['coding', 'preview', 'query', 'database_query', 'scenario', 'conceptual', 'mcq'],
     default: 'coding',
     index: true
   },
+  executionType: {
+    type: String,
+    enum: [
+      'COMPILER',
+      'QUERY_PLAYGROUND',
+      'DESIGN_WORKSPACE',
+      'MCQ_QUIZ',
+      'SPREADSHEET_EDITOR',
+      'PRESENTATION_EDITOR',
+      'DIAGRAM_BUILDER',
+      'CAMPAIGN_WORKSPACE',
+      'QA_WORKSPACE',
+      'CLOUD_SANDBOX',
+      'DEVOPS_PIPELINE',
+      'CAD_WORKSPACE',
+      'AI_ML_NOTEBOOK',
+      'TEXT_EDITOR',
+      'UNSUPPORTED'
+    ],
+    default: 'COMPILER'
+  },
+  options: [{
+    key: { type: String, enum: ['A', 'B', 'C', 'D'], required: true },
+    text: { type: String, required: true }
+  }],
+  correctOption: {
+    type: String,
+    enum: ['A', 'B', 'C', 'D', ''],
+    default: ''
+  },
+  workspaceType: {
+    type: String,
+    default: 'CODE_COMPILER'
+  },
+  questionFormat: {
+    type: String,
+    enum: [
+      'CONCEPTUAL',
+      'PRACTICAL',
+      'PROBLEM_SOLVING',
+      'SCENARIO_BASED',
+      'REAL_WORLD_APPLICATION',
+      'PROJECT_BASED',
+      'ANALYSIS',
+      'TROUBLESHOOTING'
+    ],
+    default: 'PRACTICAL'
+  },
+  learningObjective: {
+    type: String,
+    default: ''
+  },
+  instructions: {
+    type: String,
+    default: ''
+  },
+  evaluationCriteria: [{
+    type: String
+  }],
+  maxMarks: {
+    type: Number,
+    default: 100
+  },
+  verificationMethod: {
+    type: String,
+    default: 'automated_compiler'
+  },
+  semanticFingerprint: {
+    type: String,
+    default: '',
+    index: true
+  },
+  isApproved: {
+    type: Boolean,
+    default: false
+  },
+  approvedAt: {
+    type: Date,
+    default: null
+  },
+  isPublished: {
+    type: Boolean,
+    default: false
+  },
+  publishedAt: {
+    type: Date,
+    default: null
+  },
+  designRequirements: [{ type: String }],
+  expectedDeliverables: [{ type: String }],
+  requiredFigmaFeatures: [{ type: String }],
+  designRubric: [{
+    criterion: { type: String, default: '' },
+    maxMarks: { type: Number, default: 0 },
+    description: { type: String, default: '' }
+  }],
+  evaluationRubric: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
+  },
+  practiceDatabase: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
+  },
+  isPublished: {
+    type: Boolean,
+    default: true,
+    index: true
+  },
+  approvedByAdmin: {
+    type: Boolean,
+    default: false
+  },
   verificationStatus: {
     type: String,
-    enum: ['verified', 'tested', 'flagged', 'pending'],
-    default: 'verified',
+    enum: ['verified', 'tested', 'flagged', 'pending', 'ready', 'Ready', 'needs_review', 'Needs Review', 'validating', 'failed'],
+    default: 'pending',
+    index: true
+  },
+  status: {
+    type: String,
+    enum: ['Ready', 'ready', 'Generating', 'generating', 'Validating', 'validating', 'Failed', 'failed', 'Needs Review', 'needs_review', 'verified', 'tested', 'flagged', 'pending', 'Pending', 'Extracting', 'extracting'],
+    default: 'Ready',
+    index: true
+  },
+  isArchived: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  flagged: {
+    type: Boolean,
+    default: false,
     index: true
   },
   flagReason: {

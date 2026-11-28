@@ -6,9 +6,11 @@ const {
   getDomainAnalytics,
   getModules,
   getModuleTasks,
+  getTaskById,
   startTask,
   runTaskCode,
   submitTask,
+  saveCreativeDraft,
   getModuleQuestions,
   runModuleQuestionCode,
   submitModuleQuestion
@@ -21,9 +23,11 @@ router.get('/my',                          getMyDomain);
 router.get('/analytics',                   getDomainAnalytics);
 router.get('/modules',                     getModules);
 router.get('/modules/:moduleId/tasks',     getModuleTasks);
+router.get('/tasks/:taskId',                 getTaskById);
 router.post('/tasks/:taskId/start',        startTask);
 router.post('/tasks/:taskId/run',          runTaskCode);
 router.post('/tasks/:taskId/submit',       submitTask);
+router.post('/tasks/:taskId/save-draft',   saveCreativeDraft);
 
 // Dedicated Module Practice Questions
 router.get('/modules/:moduleId/questions', getModuleQuestions);

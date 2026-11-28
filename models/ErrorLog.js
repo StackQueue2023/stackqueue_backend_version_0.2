@@ -106,6 +106,31 @@ const errorLogSchema = new mongoose.Schema({
     default: false,
     index: true
   },
+  userRole: {
+    type: String,
+    enum: ['admin', 'student', 'tutor', 'public', 'system'],
+    default: 'system',
+    index: true
+  },
+  resolutionLevel: {
+    type: String,
+    enum: ['LEVEL_1_RECOVERED', 'LEVEL_2_NON_CRITICAL', 'LEVEL_3_CRITICAL'],
+    default: 'LEVEL_3_CRITICAL',
+    index: true
+  },
+  recoveryStatus: {
+    type: String,
+    enum: ['RECOVERED', 'FALLBACK_ACTIVE', 'UNRESOLVED'],
+    default: 'UNRESOLVED',
+    index: true
+  },
+  recoveryAttempts: {
+    type: Number,
+    default: 0
+  },
+  recoveryActions: [{
+    type: String
+  }],
   diagnosticDetails: {
     type: mongoose.Schema.Types.Mixed,
     default: {}

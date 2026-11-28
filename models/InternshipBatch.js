@@ -13,11 +13,46 @@ const internshipBatchSchema = new mongoose.Schema({
     uppercase: true,
     trim: true
   },
+  batchSequence: {
+    type: Number,
+    default: 1,
+    min: 1
+  },
   courseName: {
     type: String,
     required: [true, 'Internship course / domain is required'],
     trim: true,
-    default: 'General Software Engineering'
+    default: 'General Software Engineering',
+    index: true
+  },
+  internshipDomain: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  collegeName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  duration: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  internshipStartDate: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  internshipEndDate: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  feePerStudent: {
+    type: Number,
+    default: null
   },
   courseId: {
     type: mongoose.Schema.Types.ObjectId,

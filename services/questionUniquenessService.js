@@ -1,13 +1,18 @@
 /**
- * STACK QUEUE — Centralized Question Uniqueness & Duplicate Detection Service
- * Validates question uniqueness across INTERVIEW_ARENA, MODULE, and MOCK_INTERVIEW question banks.
+ * STACK QUEUE — Centralized Question Uniqueness & Semantic Duplicate Detection Service
+ * Prevents exact and semantic duplicates across modules, regenerations, and question banks
+ * within each course (using courseId isolation).
  */
+
+const crypto = require('crypto');
 
 function normalizeText(str) {
   if (!str || typeof str !== 'string') return '';
   return str
     .toLowerCase()
-    .replace(/[^\w\s]/gi, ' ')
+    .replace(/\[#\d+\]/g, ' ')
+    .replace(/\b\d+[a-z%]*\b/g, '<num>')
+    .replace(/[^\w\s<>]/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -15,9 +20,23 @@ function normalizeText(str) {
 function tokenize(str) {
   const norm = normalizeText(str);
   if (!norm) return new Set();
-  const stopwords = new Set(['the', 'is', 'at', 'which', 'on', 'in', 'a', 'an', 'and', 'or', 'to', 'for', 'of', 'with', 'by']);
+  const stopwords = new Set([
+    'the', 'is', 'at', 'which', 'on', 'in', 'a', 'an', 'and', 'or', 'to', 'for', 'of', 'with', 'by',
+    'task', 'question', 'write', 'create', 'design', 'build', 'implement', 'using', 'given', 'your',
+    'that', 'this', 'from', 'into', 'must', 'should', 'will', 'are', 'be', 'as', 'it', '<num>'
+  ]);
   const tokens = norm.split(' ').filter(w => w.length > 2 && !stopwords.has(w));
   return new Set(tokens);
+}
+
+function buildBigrams(str) {
+  const norm = normalizeText(str).replace(/<num>/g, '').trim();
+  const words = norm.split(' ').filter(Boolean);
+  const bigrams = new Set();
+  for (let i = 0; i < words.length - 1; i++) {
+    bigrams.add(`${words[i]} ${words[i + 1]}`);
+  }
+  return bigrams;
 }
 
 function calculateJaccardSimilarity(setA, setB) {
@@ -31,9 +50,19 @@ function calculateJaccardSimilarity(setA, setB) {
 }
 
 /**
- * Checks if a question uses the banned synthetic template
- * e.g. input "alpha" -> output "ALPHA", "sample data" -> "SAMPLE DATA"
+ * Generates a deterministic semantic fingerprint for a question based on
+ * normalized topic + sorted core intent tokens + task format.
  */
+function computeSemanticFingerprint(question = {}) {
+  const topicNorm = normalizeText(question.topic || '');
+  const titleTokens = Array.from(tokenize(question.title || '')).sort().slice(0, 10);
+  const stmtTokens = Array.from(tokenize(question.problemStatement || '')).sort().slice(0, 18);
+  const format = String(question.questionFormat || question.questionCategory || '').toLowerCase();
+  const diff = String(question.difficulty || '').toLowerCase();
+  const signature = `${format}|${diff}|${topicNorm}|${titleTokens.join(',')}|${stmtTokens.join(',')}`;
+  return crypto.createHash('sha256').update(signature).digest('hex').slice(0, 32);
+}
+
 function isGenericTemplateQuestion(question) {
   if (!question) return false;
 
@@ -68,20 +97,19 @@ function isGenericTemplateQuestion(question) {
 }
 
 /**
- * Validates candidate question against an array or set of existing questions.
+ * Validates candidate question against an array of existing questions.
  * Checks:
- * 1. Exact title match
- * 2. Exact problem statement match
- * 3. Normalized semantic similarity > 0.75
- * 4. Duplicate input/output pairs
- * 5. Generic template usage
+ * 1. Generic synthetic template prohibition
+ * 2. Exact semantic fingerprint match
+ * 3. Normalized title match
+ * 4. Token Jaccard (> 0.72) OR bigram Jaccard (> 0.65) semantic similarity
+ * 5. Identical test IO + moderate similarity (> 0.55)
  */
 function validateQuestionUniqueness(candidate, existingList = []) {
   if (!candidate) {
     return { isUnique: false, reason: 'Candidate question is undefined.' };
   }
 
-  // Check 1: Generic synthetic template prohibition
   if (isGenericTemplateQuestion(candidate)) {
     return {
       isUnique: false,
@@ -89,20 +117,30 @@ function validateQuestionUniqueness(candidate, existingList = []) {
     };
   }
 
+  const candFingerprint = candidate.semanticFingerprint || computeSemanticFingerprint(candidate);
   const candTitleNorm = normalizeText(candidate.title || '');
   const candStatementTokens = tokenize(candidate.problemStatement || '');
+  const candBigrams = buildBigrams(candidate.problemStatement || '');
   const candInput = normalizeText(candidate.examples?.[0]?.input || candidate.testCases?.[0]?.input || '');
   const candOutput = normalizeText(candidate.examples?.[0]?.output || candidate.testCases?.[0]?.expectedOutput || '');
 
   for (const existing of existingList) {
     if (!existing) continue;
 
-    // Check same question (ignore self if updating)
     if (candidate._id && existing._id && candidate._id.toString() === existing._id.toString()) {
       continue;
     }
 
-    // 2. Exact title comparison
+    // 1. Semantic fingerprint match
+    const existFingerprint = existing.semanticFingerprint || computeSemanticFingerprint(existing);
+    if (candFingerprint && existFingerprint && candFingerprint === existFingerprint) {
+      return {
+        isUnique: false,
+        reason: `Semantic fingerprint duplicate matched with "${existing.title}"`
+      };
+    }
+
+    // 2. Normalized title comparison
     const existTitleNorm = normalizeText(existing.title || '');
     if (candTitleNorm && existTitleNorm && candTitleNorm === existTitleNorm) {
       return {
@@ -111,20 +149,28 @@ function validateQuestionUniqueness(candidate, existingList = []) {
       };
     }
 
-    // 3. Jaccard token similarity on problem statement
+    // 3. Semantic token & bigram similarity on problem statement
     const existStatementTokens = tokenize(existing.problemStatement || '');
     const sim = calculateJaccardSimilarity(candStatementTokens, existStatementTokens);
-    if (sim > 0.80) {
+    const existBigrams = buildBigrams(existing.problemStatement || '');
+    const bigramSim = calculateJaccardSimilarity(candBigrams, existBigrams);
+
+    const sameFormat = !candidate.questionFormat || !existing.questionFormat ||
+      String(candidate.questionFormat).toUpperCase() === String(existing.questionFormat).toUpperCase();
+    const sameDifficulty = !candidate.difficulty || !existing.difficulty ||
+      String(candidate.difficulty).toLowerCase() === String(existing.difficulty).toLowerCase();
+
+    if (sameFormat && sameDifficulty && (sim > 0.78 || bigramSim > 0.72)) {
       return {
         isUnique: false,
-        reason: `High semantic similarity (${Math.round(sim * 100)}%) with question #${existing.questionNumber || existing._id}: "${existing.title}"`
+        reason: `High semantic similarity (${Math.round(Math.max(sim, bigramSim) * 100)}%) with question #${existing.questionNumber || existing._id}: "${existing.title}"`
       };
     }
 
-    // 4. Identical problem logic & input/output check
+    // 4. Identical problem logic & input/output check (within same format & difficulty)
     const existInput = normalizeText(existing.examples?.[0]?.input || existing.testCases?.[0]?.input || '');
     const existOutput = normalizeText(existing.examples?.[0]?.output || existing.testCases?.[0]?.expectedOutput || '');
-    if (candInput && existInput && candInput === existInput && candOutput === existOutput && sim > 0.60) {
+    if (sameFormat && sameDifficulty && candInput && existInput && candInput === existInput && candOutput === existOutput && sim > 0.55) {
       return {
         isUnique: false,
         reason: `Duplicate logic and identical test IO matched with question #${existing.questionNumber || existing._id}: "${existing.title}"`
@@ -132,13 +178,15 @@ function validateQuestionUniqueness(candidate, existingList = []) {
     }
   }
 
-  return { isUnique: true };
+  return { isUnique: true, semanticFingerprint: candFingerprint };
 }
 
 module.exports = {
   normalizeText,
   tokenize,
+  buildBigrams,
   calculateJaccardSimilarity,
+  computeSemanticFingerprint,
   isGenericTemplateQuestion,
   validateQuestionUniqueness
 };

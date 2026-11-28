@@ -811,7 +811,30 @@ const CATEGORY_ALIASES = {
   selenium_pom_testng: 'selenium_locators',
   selenium_bdd: 'selenium_locators',
   capstone_project: 'arrays_lists',
-  c_cpp_memory: 'arrays_lists'
+  c_cpp_memory: 'arrays_lists',
+  java_enum: 'oop_classes',
+  networking_sockets: 'methods_functions',
+  java_streams: 'arrays_lists',
+  servlets_basics: 'oop_classes',
+  web_terminology: 'oop_classes',
+  servlet_lifecycle: 'oop_classes',
+  servlet_web_xml: 'strings',
+  servlet_api_annotations: 'oop_classes',
+  design_patterns: 'oop_classes',
+  maven_build: 'strings',
+  jsp_basics: 'html_forms',
+  jstl_tags: 'html_forms',
+  jsp_jdbc_mysql: 'sql_databases',
+  xml_processing: 'strings',
+  ejb_enterprise: 'oop_classes',
+  spring_framework: 'oop_classes',
+  spring_di_ioc: 'oop_classes',
+  spring_mvc: 'html_forms',
+  spring_boot: 'oop_classes',
+  hibernate_orm: 'sql_databases',
+  junit_mockito: 'methods_functions',
+  enterprise_project: 'oop_classes',
+  mock_interview: 'oop_classes'
 };
 
 module.exports = {

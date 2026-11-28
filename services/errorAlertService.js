@@ -9,11 +9,14 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const nodemailer = require('nodemailer');
+const mongoose = require('mongoose');
 const { sanitizeString, sanitizeObject, parseStackTrace, generateRemediationHint } = require('../utils/errorSanitizer');
 
 // Local fallback queue path for DB outages
 const LOGS_DIR = path.join(__dirname, '..', 'logs');
 const FALLBACK_QUEUE_FILE = path.join(LOGS_DIR, 'pending_alerts.json');
+
+let isFlushing = false;
 
 // Ensure logs directory exists (skip in Vercel serverless functions)
 if (!process.env.VERCEL && !fs.existsSync(LOGS_DIR)) {
@@ -116,6 +119,8 @@ function saveToFallbackQueue(alertData) {
  * Flush pending alerts from fallback file to MongoDB once DB is connected
  */
 async function flushFallbackQueue() {
+  if (isFlushing || mongoose.connection.readyState !== 1) return;
+  isFlushing = true;
   try {
     if (!fs.existsSync(FALLBACK_QUEUE_FILE)) return;
     const fileContent = fs.readFileSync(FALLBACK_QUEUE_FILE, 'utf8');
@@ -124,6 +129,7 @@ async function flushFallbackQueue() {
 
     const ErrorLog = require('../models/ErrorLog');
     for (const item of queue) {
+      if (mongoose.connection.readyState !== 1) break;
       try {
         await ErrorLog.updateOne(
           { errorId: item.errorId },
@@ -139,6 +145,8 @@ async function flushFallbackQueue() {
     console.log(`[ErrorMonitor] Flushed ${queue.length} pending error alerts from fallback queue to MongoDB.`);
   } catch (err) {
     // Non-blocking
+  } finally {
+    isFlushing = false;
   }
 }
 
@@ -183,7 +191,7 @@ function resolvePageAndModule(route = '') {
   if (cleanRoute.startsWith('/admin/offers')) return { pageName: 'Offers Management', moduleName: 'Offers' };
   if (cleanRoute.startsWith('/admin/users')) return { pageName: 'User Management', moduleName: 'User Management' };
   if (cleanRoute.startsWith('/admin/error-logs')) return { pageName: 'Error Monitoring', moduleName: 'Diagnostics' };
-  if (cleanRoute.startsWith('/admin/domain-management')) return { pageName: 'Domain Management', moduleName: 'Domains' };
+  if (cleanRoute.startsWith('/admin/courses')) return { pageName: 'Course Management', moduleName: 'Courses' };
   if (cleanRoute.startsWith('/admin/announcements')) return { pageName: 'Admin Announcements', moduleName: 'Announcements' };
   if (cleanRoute.startsWith('/admin/live-monitor')) return { pageName: 'Live Monitor', moduleName: 'Live Classes' };
   if (cleanRoute.startsWith('/admin/questions')) return { pageName: 'Question Manager', moduleName: 'Interview Prep' };
@@ -589,22 +597,24 @@ async function dispatchEmailWithRetry(alertData, retryCount = 0) {
     const latency = Date.now() - startTime;
     console.log(`[ErrorMonitor Alert Sent] ${alertData.errorId} dispatched to ${adminEmail} in ${latency}ms (MessageId: ${info.messageId})`);
 
-    // Update DB with success status
-    try {
-      const ErrorLog = require('../models/ErrorLog');
-      await ErrorLog.updateOne(
-        { errorId: alertData.errorId },
-        {
-          $set: {
-            alertStatus: 'SENT',
-            lastAlertSentAt: new Date(),
-            dispatchLatencyMs: latency,
-            alertAttempts: retryCount + 1
+    // Update DB with success status if connected
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const ErrorLog = require('../models/ErrorLog');
+        await ErrorLog.updateOne(
+          { errorId: alertData.errorId },
+          {
+            $set: {
+              alertStatus: 'SENT',
+              lastAlertSentAt: new Date(),
+              dispatchLatencyMs: latency,
+              alertAttempts: retryCount + 1
+            }
           }
-        }
-      );
-    } catch (e) {
-      // Non-blocking DB update error
+        );
+      } catch (e) {
+        // Non-blocking DB update error
+      }
     }
 
     return { success: true, latency };
@@ -618,20 +628,22 @@ async function dispatchEmailWithRetry(alertData, retryCount = 0) {
       }, delay);
     } else {
       console.error(`[ErrorMonitor Alert Exhausted] Maximum retries reached for ${alertData.errorId}. Preserved in database/queue.`);
-      try {
-        const ErrorLog = require('../models/ErrorLog');
-        await ErrorLog.updateOne(
-          { errorId: alertData.errorId },
-          {
-            $set: {
-              alertStatus: 'FAILED',
-              alertError: smtpErr.message,
-              alertAttempts: retryCount + 1
+      if (mongoose.connection.readyState === 1) {
+        try {
+          const ErrorLog = require('../models/ErrorLog');
+          await ErrorLog.updateOne(
+            { errorId: alertData.errorId },
+            {
+              $set: {
+                alertStatus: 'FAILED',
+                alertError: smtpErr.message,
+                alertAttempts: retryCount + 1
+              }
             }
-          }
-        );
-      } catch (e) {
-        // Non-blocking
+          );
+        } catch (e) {
+          // Non-blocking
+        }
       }
     }
 
@@ -779,25 +791,30 @@ async function captureError(err, context = {}) {
     };
 
     // Save to Database (or Fallback File if DB is down)
-    try {
-      const ErrorLog = require('../models/ErrorLog');
-      // If error already exists with this fingerprint, update occurrences and lastOccurredAt
-      const existingDoc = await ErrorLog.findOne({ fingerprint, isResolved: false });
-      if (existingDoc) {
-        existingDoc.occurrences += 1;
-        existingDoc.lastOccurredAt = now;
-        if (shouldSendEmail) {
-          existingDoc.alertStatus = 'PENDING';
-          existingDoc.errorId = errorId; // update to latest error ID for alert correlation
-        }
-        await existingDoc.save();
-        alertData.occurrences = existingDoc.occurrences;
-      } else {
-        await ErrorLog.create(alertData);
-      }
-    } catch (dbErr) {
-      console.error(`[ErrorMonitor DB Write Failed] ${dbErr.message} — Writing to local fallback queue`);
+    if (mongoose.connection.readyState !== 1) {
+      // Database not ready — directly save to local fallback queue without querying ErrorLog
       saveToFallbackQueue(alertData);
+    } else {
+      try {
+        const ErrorLog = require('../models/ErrorLog');
+        // If error already exists with this fingerprint, update occurrences and lastOccurredAt
+        const existingDoc = await ErrorLog.findOne({ fingerprint, isResolved: false });
+        if (existingDoc) {
+          existingDoc.occurrences += 1;
+          existingDoc.lastOccurredAt = now;
+          if (shouldSendEmail) {
+            existingDoc.alertStatus = 'PENDING';
+            existingDoc.errorId = errorId; // update to latest error ID for alert correlation
+          }
+          await existingDoc.save();
+          alertData.occurrences = existingDoc.occurrences;
+        } else {
+          await ErrorLog.create(alertData);
+        }
+      } catch (dbErr) {
+        console.error(`[ErrorMonitor DB Write Failed] ${dbErr.message} — Writing to local fallback queue`);
+        saveToFallbackQueue(alertData);
+      }
     }
 
     // Trigger Email Alert Immediately (Event-driven, asynchronous)
@@ -919,12 +936,38 @@ async function captureFrontendError(payload = {}, context = {}) {
       });
     }
 
-    const alertStatus = shouldSendEmail ? 'PENDING' : 'THROTTLED';
+    const recoveryStatus = String(payload.recoveryStatus || 'UNRESOLVED').toUpperCase();
+    const isLevel1Recovered = recoveryStatus === 'RECOVERED';
+    const isLevel2NonCritical = recoveryStatus === 'FALLBACK_ACTIVE' || (!isCritical && !isLevel1Recovered);
+    const resolutionLevel = isLevel1Recovered
+      ? 'LEVEL_1_RECOVERED'
+      : isLevel2NonCritical
+        ? 'LEVEL_2_NON_CRITICAL'
+        : 'LEVEL_3_CRITICAL';
+    const recoveryAttempts = parseInt(payload.recoveryAttempts, 10) || 0;
+    const recoveryActions = Array.isArray(payload.recoveryActions) ? payload.recoveryActions.slice(0, 10) : [];
+    const rawRole = String(payload.userRole || context.req?.user?.role || '').toLowerCase();
+    const userRole = ['admin', 'student', 'tutor', 'public'].includes(rawRole)
+      ? rawRole
+      : (route.startsWith('/admin') ? 'admin' : route.startsWith('/student') ? 'student' : route.startsWith('/trainer') || route.startsWith('/tutor') ? 'tutor' : 'public');
+
+    // Level 1 (Successfully Recovered) NEVER sends an admin email.
+    // Level 2 (Non-Critical Unresolved) only sends email if explicitly escalated.
+    // Level 3 (Critical Unresolved) sends immediate admin email (subject to fingerprint deduplication).
+    if (isLevel1Recovered || (isLevel2NonCritical && !payload.escalateToAdmin)) {
+      shouldSendEmail = false;
+    }
+
+    const alertStatus = isLevel1Recovered
+      ? 'SUPPRESSED'
+      : shouldSendEmail
+        ? 'PENDING'
+        : (isLevel2NonCritical ? 'SUPPRESSED' : 'THROTTLED');
 
     const alertData = {
       errorId: correlationId,
       fingerprint,
-      severity,
+      severity: isLevel1Recovered ? 'LOW' : severity,
       errorType: errorCategory,
       errorCategory,
       message,
@@ -941,6 +984,15 @@ async function captureFrontendError(payload = {}, context = {}) {
       moduleName,
       failedApi,
       isFrontend: true,
+      userRole,
+      resolutionLevel,
+      recoveryStatus,
+      recoveryAttempts,
+      recoveryActions,
+      isResolved: isLevel1Recovered,
+      resolvedAt: isLevel1Recovered ? now : undefined,
+      resolvedByName: isLevel1Recovered ? 'Auto-Recovery Engine' : undefined,
+      resolutionNotes: isLevel1Recovered ? `Automatically recovered after ${recoveryAttempts} attempt(s).` : undefined,
       diagnosticDetails: sanitizedDiagnostics,
       diagnosticDetailsHtml,
       remediationHint,
@@ -951,28 +1003,32 @@ async function captureFrontendError(payload = {}, context = {}) {
       timestamp: occurredAtIST,
       firstOccurredAt: now,
       lastOccurredAt: now,
-      emailSubject: `[STACK QUEUE UI ALERT] [${severity}] ${pageName} Failed to Load`
+      emailSubject: `[STACK QUEUE UI ALERT] [${severity}] ${pageName} Failed to Load (Attempts: ${recoveryAttempts})`
     };
 
     // Save to Database (or Fallback File)
-    try {
-      const ErrorLog = require('../models/ErrorLog');
-      const existingDoc = await ErrorLog.findOne({ fingerprint, isResolved: false });
-      if (existingDoc) {
-        existingDoc.occurrences += 1;
-        existingDoc.lastOccurredAt = now;
-        if (shouldSendEmail) {
-          existingDoc.alertStatus = 'PENDING';
-          existingDoc.errorId = correlationId;
-        }
-        await existingDoc.save();
-        alertData.occurrences = existingDoc.occurrences;
-      } else {
-        await ErrorLog.create(alertData);
-      }
-    } catch (dbErr) {
-      console.error(`[Frontend ErrorMonitor DB Write Failed] ${dbErr.message} — writing fallback`);
+    if (mongoose.connection.readyState !== 1) {
       saveToFallbackQueue(alertData);
+    } else {
+      try {
+        const ErrorLog = require('../models/ErrorLog');
+        const existingDoc = await ErrorLog.findOne({ fingerprint, isResolved: false });
+        if (existingDoc) {
+          existingDoc.occurrences += 1;
+          existingDoc.lastOccurredAt = now;
+          if (shouldSendEmail) {
+            existingDoc.alertStatus = 'PENDING';
+            existingDoc.errorId = correlationId;
+          }
+          await existingDoc.save();
+          alertData.occurrences = existingDoc.occurrences;
+        } else {
+          await ErrorLog.create(alertData);
+        }
+      } catch (dbErr) {
+        console.error(`[Frontend ErrorMonitor DB Write Failed] ${dbErr.message} — writing fallback`);
+        saveToFallbackQueue(alertData);
+      }
     }
 
     // Trigger Email Alert Immediately

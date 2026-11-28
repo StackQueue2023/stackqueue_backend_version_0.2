@@ -2,12 +2,14 @@ const Module = require('../models/Module');
 const Course = require('../models/Course');
 const DomainTask = require('../models/DomainTask');
 const { computeModuleSignature, classifyConceptCategories } = require('./moduleScopeEngine');
+const { isCorruptedOrNoise, isMetadataOnly, stripSyllabusMetadata, sanitizeTopicString } = require('./syllabusTextSanitizer');
 
 /**
- * Filter out footer noise, addresses, page counters, and table headers
+ * Filter out footer noise, addresses, page counters, HR/task metadata, and table headers
  */
 function isNoiseTopic(str) {
   if (!str || typeof str !== 'string') return true;
+  if (isMetadataOnly(str) || isCorruptedOrNoise(str)) return true;
   const s = str.trim().toLowerCase();
   if (s.length < 2) return true;
   if (/^(?:s\.?no|sl\.?no|#|no\.?|serial no)/i.test(s)) return true;
@@ -16,6 +18,11 @@ function isNoiseTopic(str) {
   if (/^page\s*\d+/i.test(s)) return true;
   if (/^\d+\s*(?:hrs?|hours?|mins?|minutes?)$/i.test(s)) return true;
   if (/^(?:python|java|cpp|c\+\+|react|web|node|data science|selenium)\s+syllabus$/i.test(s)) return true;
+  if (/%?PDF-[\d.]+/i.test(s)) return true;
+  if (/^[%&|{}\]\[\\^~`$@*]/.test(s)) return true;
+  if (/[%&|{}\]\[\\^~`$@*]{2,}/.test(s)) return true;
+  const alphaChars = (s.match(/[a-zA-Z]/g) || []).length;
+  if (alphaChars < 3 || alphaChars / s.length < 0.35) return true;
   return false;
 }
 
@@ -24,10 +31,9 @@ function isNoiseTopic(str) {
  */
 function cleanTopicName(raw) {
   if (!raw) return '';
-  return raw
+  return stripSyllabusMetadata(raw)
     .replace(/^(?:[-•*]|\d+[.)])\s*/, '')
-    .replace(/\b\d+\s*(?:hrs?|hours?|h|mins?|minutes?)\b/gi, '')
-    .replace(/^[-–—:\s|]+|[-–—:\s|]+$/g, '')
+    .replace(/[%&|{}\]\[\\^~`$@*]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -146,14 +152,17 @@ async function extractCourseSyllabusTopics(courseId) {
 
   let modules = await Module.find({
     courseId: course._id,
-    isPublished: { $ne: false }
+    isPublished: { $ne: false },
+    isArchived: { $ne: true }
   }).sort({ order: 1 });
 
   if (!modules || modules.length === 0) {
-    modules = await Module.find({
+    return {
+      courseId: course._id,
+      courseTitle: course.title,
       domain: domainKey,
-      isPublished: { $ne: false }
-    }).sort({ order: 1 });
+      modules: []
+    };
   }
 
   const result = [];
@@ -161,62 +170,35 @@ async function extractCourseSyllabusTopics(courseId) {
   for (const mod of modules) {
     let topics = [];
 
-    // 1. Always preserve the actual stored syllabus topics from DB first (never overwrite by order!)
+    // 1. Strictly preserve the actual syllabus topics extracted from the uploaded PDF
     if (Array.isArray(mod.topics) && mod.topics.length > 0) {
-      topics = mod.topics.filter(t => !isNoiseTopic(t)).map(cleanTopicName).filter(Boolean);
-
-      // Guard against topics poisoned by legacy order-based canonical mapping
-      const titleCats = classifyConceptCategories(mod.title || '');
-      const topicsCats = classifyConceptCategories(topics.join(' '));
-      if (titleCats.length > 0 && topicsCats.length > 0) {
-        const hasOverlap = titleCats.some(c => topicsCats.includes(c));
-        if (!hasOverlap) {
-          topics = [];
-        }
-      }
-
-      // Also detect exact legacy CANONICAL_MODULE_TOPICS[domainKey][mod.order] stamps that don't match mod.title
-      if (topics.length > 0) {
-        const legacyCanonical = CANONICAL_MODULE_TOPICS[domainKey]?.[mod.order];
-        if (Array.isArray(legacyCanonical) && legacyCanonical.length > 0) {
-          const legacySet = new Set(legacyCanonical.map(t => t.toLowerCase()));
-          const matchesLegacyCount = topics.filter(t => legacySet.has(t.toLowerCase())).length;
-          if (matchesLegacyCount >= 2 && !/^module\s+\d+$/i.test((mod.title || '').trim())) {
-            const stopWords = new Set(['introduction', 'basic', 'basics', 'complete', 'create', 'learn', 'python', 'java', 'selenium', 'javascript', 'working', 'with', 'using', 'part', 'concept', 'concepts', 'operations', 'handling', 'management', 'framework', 'tutorial', 'project', 'until', 'completed', 'special', 'add', 'ons']);
-            const titleWords = String(mod.title || '')
-              .toLowerCase()
-              .replace(/[^a-z0-9\s]/g, ' ')
-              .split(/\s+/)
-              .filter(w => w.length >= 3 && !stopWords.has(w));
-            const joinedTopics = topics.join(' ').toLowerCase();
-            if (titleWords.length > 0 && !titleWords.some(w => joinedTopics.includes(w))) {
-              topics = [];
-            }
-          }
-        }
-      }
+      topics = mod.topics
+        .filter(t => !isNoiseTopic(t) && !isCorruptedOrNoise(t))
+        .map(cleanTopicName)
+        .filter(t => t && !isNoiseTopic(t) && !isCorruptedOrNoise(t));
     }
 
     // 2. If empty or only contains the bare module title, derive clean subtopics from module title & description
     if (!topics || topics.length === 0) {
       const cleanModTitle = cleanTopicName(mod.title);
       const rawDesc = (mod.description || '').trim();
-      const descParts = rawDesc && !rawDesc.startsWith('Comprehensive module')
-        ? rawDesc.split(/[,;&|]+/).map(cleanTopicName).filter(t => t && !isNoiseTopic(t) && t.length > 3)
+      const descParts = rawDesc && !rawDesc.startsWith('Comprehensive module') && !isCorruptedOrNoise(rawDesc)
+        ? rawDesc.split(/[,;&|]+/).map(cleanTopicName).filter(t => t && !isNoiseTopic(t) && !isCorruptedOrNoise(t) && t.length > 3)
         : [];
 
-      const titleParts = cleanModTitle.split(/[,&]+|\band\b/i).map(cleanTopicName).filter(t => t && t.length > 2);
-      const combined = Array.from(new Set([...titleParts, ...descParts]));
+      const titleParts = cleanModTitle.split(/[,&]+|\band\b/i).map(cleanTopicName).filter(t => t && !isNoiseTopic(t) && !isCorruptedOrNoise(t) && t.length > 2);
+      const combined = Array.from(new Set([...titleParts, ...descParts])).filter(t => t && !isCorruptedOrNoise(t));
 
       if (combined.length >= 2) {
         topics = combined;
       } else {
-        topics = [
-          `${cleanModTitle} — Core Concepts`,
-          `${cleanModTitle} — Syntax & Implementation`,
-          `${cleanModTitle} — Practical Applications`
-        ];
+        topics = [cleanModTitle || mod.title];
       }
+    }
+
+    // Sanitize module description if it contains PDF header noise
+    if (isCorruptedOrNoise(mod.description) || /%?PDF-[\d.]+/i.test(mod.description || '')) {
+      mod.description = `Comprehensive module covering ${mod.title}.`;
     }
 
     // Ensure module has clean topics and signature saved

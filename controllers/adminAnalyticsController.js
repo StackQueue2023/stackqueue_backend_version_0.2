@@ -54,8 +54,20 @@ async function buildDatabaseStudentAnalytics() {
     if (!p.userId) return; // Skip orphaned profiles
     const key = getStudentKey(p.userId, p, null);
 
-    const isLmsStudent = p.studentType === 'LMS' || (!p.batchId && !p.collegeId);
-    const resolvedStudentType = isLmsStudent ? 'LMS' : (p.studentType || 'COLLEGE_TRAINING');
+    const userType = p.userId.studentType;
+    const hasExplicitCourseEnrollment = Boolean(p.enrolledCourseId) || (Array.isArray(p.previousCourses) && p.previousCourses.length > 0);
+    const isInternshipOnly = userType === 'INTERNSHIP' && !hasExplicitCourseEnrollment;
+    const isLmsStudent = !isInternshipOnly && (
+      userType === 'LMS' ||
+      userType === 'BOTH' ||
+      p.studentType === 'LMS' ||
+      (!p.batchId && !p.collegeId && userType !== 'COLLEGE_TRAINING')
+    );
+    const resolvedStudentType = isInternshipOnly
+      ? 'INTERNSHIP'
+      : isLmsStudent
+      ? (userType === 'BOTH' ? 'BOTH' : 'LMS')
+      : (p.studentType || userType || 'COLLEGE_TRAINING');
 
     if (!studentMap.has(key)) {
       studentMap.set(key, {
@@ -439,22 +451,23 @@ exports.getCourseAnalytics = async (req, res) => {
 
     const FeePlan = require('../models/FeePlan');
     const PaymentTransaction = require('../models/PaymentTransaction');
-    const Domain = require('../models/Domain');
 
-    // 1. Fetch live courses, domains, fee plans, verified transactions, and LMS batches
-    const [allCourses, catalogDomains, feePlans, verifiedTxns, lmsBatches] = await Promise.all([
+    // 1. Fetch live courses, fee plans, verified transactions, and LMS batches
+    const [allCourses, feePlans, verifiedTxns, lmsBatches] = await Promise.all([
       Course.find({ isActive: { $ne: false } }).select('title category domain slug level').lean(),
-      Domain.find().select('name slug title').lean(),
       FeePlan.find({ category: 'Courses' }).lean(),
       PaymentTransaction.find({ category: 'Courses', status: 'Verified' }).lean(),
       Batch.find({ batchType: 'LMS', collegeId: null }).populate('studentIds', 'studentId name email').lean()
     ]);
 
     // 2. Filter students if courseId provided
-    // STRICT REQUIREMENT: Only active, verified LMS students belong to regular Course Analytics!
-    // College Training students belong strictly to College Training Analytics / Batches.
+    // STRICT REQUIREMENT: Only active, verified LMS / Course Management students belong to regular Course Analytics!
+    // Internship-only and College Training-only students must NEVER appear here unless they have an actual LMS course enrollment.
     let filteredStudents = analytics.students.filter(
-      s => (s.studentType === 'LMS' || (s.courses && s.courses.some(c => c.type === 'LMS'))) && s.isActive !== false
+      s =>
+        s.studentType !== 'INTERNSHIP' &&
+        (s.studentType === 'LMS' || s.studentType === 'BOTH' || (s.courses && s.courses.some(c => c.type === 'LMS'))) &&
+        s.isActive !== false
     );
     if (courseId) {
       filteredStudents = filteredStudents.filter(s =>
@@ -911,96 +924,147 @@ exports.getCollegeTrainingAnalytics = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 exports.getInternshipAnalytics = async (req, res) => {
   try {
-    const FeePlan = require('../models/FeePlan');
-    const PaymentTransaction = require('../models/PaymentTransaction');
+    const InternshipBatch = require('../models/InternshipBatch');
+    const InternshipStudent = require('../models/InternshipStudent');
+    const { courseName, domain, college, batchName, status } = req.query;
 
-    const [internships, feePlans, verifiedTxns] = await Promise.all([
+    const [internships, batches, allIntStudents] = await Promise.all([
       Internship.find({ isActive: true }).select('title domain stipend durationWeeks durationText').lean(),
-      FeePlan.find({ category: 'Internships' }).lean(),
-      PaymentTransaction.find({ category: 'Internships', status: 'Verified' }).lean()
+      InternshipBatch.find().sort({ createdAt: -1 }).lean(),
+      InternshipStudent.find()
+        .populate('batchId', 'batchName batchCode courseName internshipDomain collegeName duration internshipStartDate internshipEndDate')
+        .sort({ createdAt: -1 })
+        .lean()
     ]);
 
-    let totalAgreed = 0;
-    let totalPaid = 0;
-    let totalPending = 0;
-
-    feePlans.forEach(f => {
-      totalAgreed += (f.totalAgreedFee || 0);
-      totalPaid += (f.totalPaid || 0);
-      totalPending += (f.remainingBalance || 0);
-    });
-
-    verifiedTxns.forEach(t => {
-      if (totalPaid === 0) totalPaid += (t.amount || 0);
-    });
-    totalPending = Math.max(0, totalAgreed - totalPaid);
-
-    // Track-wise comparison with financial metrics
-    const trackDistribution = internships.map((item, i) => {
-      const matchingPlans = feePlans.filter(f =>
-        (f.programName && f.programName.toLowerCase() === item.title.toLowerCase()) ||
-        (f.domain && f.domain.toLowerCase() === (item.domain || '').toLowerCase())
-      );
-      const trackAgreed = matchingPlans.reduce((s, p) => s + (p.totalAgreedFee || 0), 0);
-      const trackPaid = matchingPlans.reduce((s, p) => s + (p.totalPaid || 0), 0);
-      const trackPending = Math.max(0, trackAgreed - trackPaid);
+    let studentRows = allIntStudents.map(s => {
+      const b = s.batchId && typeof s.batchId === 'object' ? s.batchId : null;
+      const resolvedCourse = s.courseName || b?.courseName || 'Internship';
+      const resolvedDomain = s.internshipDomain || b?.internshipDomain || resolvedCourse;
+      const resolvedBatch = s.batchName || b?.batchName || s.batchCode || 'Internship Batch';
+      const resolvedCollege = s.college || b?.collegeName || 'Not Available';
+      const resolvedDuration =
+        (s.internshipStartDate && s.internshipEndDate ? `${s.internshipStartDate} - ${s.internshipEndDate}` : '') ||
+        b?.duration ||
+        '15 Days';
+      const fee = Number(s.fee || 0);
+      const collected = Number(s.paidAmount || 0);
+      const pending = Number(s.pendingAmount ?? Math.max(0, fee - collected));
+      const payStatus =
+        s.paymentStatus === 'Fully Paid'
+          ? 'Paid'
+          : s.paymentStatus === 'Partially Paid'
+          ? 'Partially Paid'
+          : 'Unpaid';
 
       return {
-        internshipId: item._id,
-        title: item.title,
-        name: item.title,
-        domain: item.domain || 'Technology',
-        durationText: item.durationText || `${item.durationWeeks || 8} Weeks`,
-        fellowCount: matchingPlans.length,
-        totalAgreed: trackAgreed,
-        collected: trackPaid,
-        pending: trackPending,
-        studentCount: matchingPlans.length,
-        color: ['#10B981', '#3B82F6', '#8B2BE2', '#EC4899', '#F59E0B'][i % 5]
+        id: String(s._id),
+        studentId: s.username || String(s._id).slice(-8).toUpperCase(),
+        name: s.studentName,
+        studentName: s.studentName,
+        email: s.email,
+        collegeName: resolvedCollege,
+        courseName: resolvedCourse,
+        internshipTitle: resolvedCourse,
+        internshipDomain: resolvedDomain,
+        domain: resolvedDomain,
+        batchId: b?._id ? String(b._id) : (s.batchId ? String(s.batchId) : ''),
+        batchName: resolvedBatch,
+        duration: resolvedDuration,
+        fee,
+        totalAgreed: fee,
+        collected,
+        pending,
+        paymentStatus: payStatus,
+        status: payStatus,
+        completion: Number(s.overallProgress || 0)
       };
     });
 
-    // Duration-wise comparison for financial analytics
-    const durationMap = {
-      '15 Days': { name: '15 Days Short-Term', totalAgreed: 0, collected: 0, pending: 0, studentCount: 0 },
-      '1 Month': { name: '1 Month Track', totalAgreed: 0, collected: 0, pending: 0, studentCount: 0 },
-      '2 Months': { name: '2 Months Track', totalAgreed: 0, collected: 0, pending: 0, studentCount: 0 },
-      '3 Months': { name: '3 Months Track', totalAgreed: 0, collected: 0, pending: 0, studentCount: 0 },
-      '6 Months': { name: '6 Months Track', totalAgreed: 0, collected: 0, pending: 0, studentCount: 0 }
-    };
+    // Collect filter options before applying query filters
+    const filterCourses = Array.from(new Set(studentRows.map(r => r.courseName).filter(Boolean)));
+    const filterDomains = Array.from(new Set(studentRows.map(r => r.internshipDomain).filter(Boolean)));
+    const filterColleges = Array.from(new Set(studentRows.map(r => r.collegeName).filter(Boolean)));
+    const filterBatches = Array.from(new Set(studentRows.map(r => r.batchName).filter(Boolean)));
 
-    feePlans.forEach(f => {
-      const dur = f.courseDuration || '3 Months';
-      let matchedKey = Object.keys(durationMap).find(k => dur.includes(k)) || '3 Months';
-      durationMap[matchedKey].totalAgreed += (f.totalAgreedFee || 0);
-      durationMap[matchedKey].collected += (f.totalPaid || 0);
-      durationMap[matchedKey].pending += (f.remainingBalance || 0);
-      durationMap[matchedKey].studentCount += 1;
+    if (courseName && courseName !== 'All') {
+      studentRows = studentRows.filter(r => r.courseName.toLowerCase() === courseName.toLowerCase());
+    }
+    if (domain && domain !== 'All') {
+      studentRows = studentRows.filter(r => r.internshipDomain.toLowerCase() === domain.toLowerCase());
+    }
+    if (college && college !== 'All') {
+      studentRows = studentRows.filter(r => r.collegeName.toLowerCase() === college.toLowerCase());
+    }
+    if (batchName && batchName !== 'All') {
+      studentRows = studentRows.filter(r => r.batchName.toLowerCase() === batchName.toLowerCase());
+    }
+    if (status && status !== 'All') {
+      studentRows = studentRows.filter(r => r.paymentStatus.toLowerCase() === status.toLowerCase());
+    }
+
+    const totalAgreed = studentRows.reduce((s, r) => s + r.fee, 0);
+    const totalPaid = studentRows.reduce((s, r) => s + (r.paymentStatus === 'Paid' ? r.fee : r.collected), 0);
+    const totalPending = Math.max(0, totalAgreed - totalPaid);
+
+    // Course / Track distribution
+    const courseMap = new Map();
+    studentRows.forEach(r => {
+      const entry = courseMap.get(r.courseName) || {
+        internshipId: r.courseName,
+        title: r.courseName,
+        name: r.courseName,
+        domain: r.internshipDomain,
+        enrolledCount: 0,
+        studentCount: 0,
+        totalAgreed: 0,
+        collected: 0,
+        pending: 0
+      };
+      entry.enrolledCount += 1;
+      entry.studentCount += 1;
+      entry.totalAgreed += r.fee;
+      entry.collected += (r.paymentStatus === 'Paid' ? r.fee : r.collected);
+      entry.pending = Math.max(0, entry.totalAgreed - entry.collected);
+      courseMap.set(r.courseName, entry);
     });
+    const internshipDistribution = Array.from(courseMap.values()).sort((a, b) => b.enrolledCount - a.enrolledCount);
 
-    const durationComparison = Object.values(durationMap);
-
-    // Student-wise payment details
-    const studentRows = feePlans.map(f => ({
-      id: f._id,
-      name: f.studentName,
-      studentName: f.studentName,
-      studentId: f.studentCode,
-      email: f.studentEmail || 'student@stackqueue.in',
-      internshipTitle: f.programName,
-      domain: f.domain || 'Technology',
-      duration: f.courseDuration || '3 Months',
-      totalAgreed: f.totalAgreedFee || 0,
-      collected: f.totalPaid || 0,
-      pending: f.remainingBalance || 0,
-      status: f.remainingBalance === 0 ? 'Paid' : f.totalPaid > 0 ? 'Partial' : 'Pending'
+    // Domain distribution
+    const domMap = new Map();
+    studentRows.forEach(r => {
+      const entry = domMap.get(r.internshipDomain) || { name: r.internshipDomain, count: 0 };
+      entry.count += 1;
+      domMap.set(r.internshipDomain, entry);
+    });
+    const domainPalette = ['#10B981', '#3B82F6', '#8B2BE2', '#EC4899', '#F59E0B', '#06B6D4'];
+    const domainDistribution = Array.from(domMap.values()).map((d, idx) => ({
+      ...d,
+      color: domainPalette[idx % domainPalette.length]
     }));
+
+    const statusDistribution = [
+      { name: 'Paid', count: studentRows.filter(r => r.paymentStatus === 'Paid').length, color: '#10B981' },
+      { name: 'Unpaid', count: studentRows.filter(r => r.paymentStatus === 'Unpaid').length, color: '#64748B' },
+      { name: 'Partially Paid', count: studentRows.filter(r => r.paymentStatus === 'Partially Paid').length, color: '#F59E0B' }
+    ].filter(s => s.count > 0);
+
+    const topCourse = internshipDistribution[0];
+    const peakInternship = topCourse
+      ? {
+          title: topCourse.title,
+          domain: topCourse.domain,
+          enrolledCount: topCourse.enrolledCount,
+          stipend: studentRows.find(r => r.courseName === topCourse.title)?.fee || 0
+        }
+      : { title: 'No Internship Batches', domain: '—', enrolledCount: 0, stipend: 0 };
 
     return res.json({
       success: true,
       data: {
-        totalInternships: internships.length,
-        totalFellows: feePlans.length,
+        totalInternships: Math.max(internshipDistribution.length, batches.length),
+        totalBatches: batches.length,
+        totalFellows: studentRows.length,
         financials: {
           totalAgreed,
           totalFees: totalAgreed,
@@ -1009,17 +1073,20 @@ exports.getInternshipAnalytics = async (req, res) => {
           pendingAmount: totalPending,
           totalPending
         },
+        peakInternship,
         internships,
-        internshipDistribution: trackDistribution,
-        trackDistribution,
-        durationComparison,
-        domainDistribution: [],
-        timelineDistribution: [],
-        statusDistribution: [
-          { name: 'Active Immersion', count: feePlans.filter(p => p.status === 'Active').length, color: '#10B981' },
-          { name: 'Completed & Certified', count: feePlans.filter(p => p.status === 'Completed').length, color: '#3B82F6' }
-        ],
-        studentRows
+        internshipDistribution,
+        trackDistribution: internshipDistribution,
+        domainDistribution,
+        statusDistribution,
+        studentRows,
+        filters: {
+          courses: filterCourses,
+          domains: filterDomains,
+          colleges: filterColleges,
+          batches: filterBatches,
+          paymentStatuses: ['All', 'Paid', 'Unpaid', 'Partially Paid']
+        }
       }
     });
   } catch (err) {

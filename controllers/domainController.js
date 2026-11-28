@@ -57,65 +57,40 @@ async function resolveCourseForStudent(profile, requestedCourseId, requestedDoma
     }
   }
 
-  // 2. Student's official enrolledCourseId from profile is the primary source of truth
+  // 2. If student belongs to a Batch with a courseId, that batch's courseId is authoritative
+  if (!course && profile?.batchId) {
+    const Batch = require('../models/Batch');
+    const bId = profile.batchId._id || profile.batchId;
+    const batchDoc = await Batch.findById(bId).select('courseId name').lean();
+    if (batchDoc?.courseId) {
+      course = await Course.findById(batchDoc.courseId);
+      // Do NOT fallback to an unrelated course if batchDoc.courseId is not found
+      return course || null;
+    }
+  }
+
+  // 3. Student's official enrolledCourseId from profile
   if (!course && profile?.enrolledCourseId) {
     const cId = profile.enrolledCourseId._id || profile.enrolledCourseId;
     course = await Course.findById(cId);
   }
 
-  // 3. Fallback to requestedDomain or profile.domain ONLY if no enrolledCourseId exists
-  if (!course && (requestedDomain || profile?.domain)) {
-    const targetDomain = (requestedDomain || profile?.domain || '').toLowerCase().trim();
+  // 4. Fallback to requestedDomain ONLY if no enrolledCourseId exists (never pick arbitrary first course in DB)
+  if (!course && requestedDomain) {
+    const targetDomain = String(requestedDomain).toLowerCase().trim();
     if (targetDomain) {
-      const candidateCourses = await Course.find({
+      course = await Course.findOne({
+        isActive: { $ne: false },
         $or: [
           { slug: targetDomain },
           { slug: new RegExp(`^${targetDomain}$`, 'i') },
-          { title: new RegExp(`^${targetDomain}$`, 'i') },
-          { domain: targetDomain }
+          { title: new RegExp(`^${targetDomain}$`, 'i') }
         ]
       });
-
-      if (candidateCourses && candidateCourses.length > 0) {
-        for (const cand of candidateCourses) {
-          const cMods = await Module.countDocuments({ courseId: cand._id });
-          if (cMods > 0) {
-            course = cand;
-            break;
-          }
-        }
-        if (!course) course = candidateCourses[0];
-      }
     }
   }
 
-  // 4. Default active course
-  if (!course) {
-    course = await Course.findOne({ isActive: true }).sort({ createdAt: -1 });
-  }
-
-  if (!course) {
-    course = await Course.findOne().sort({ createdAt: -1 });
-  }
-
-  // Keep student profile enrolledCourseId and domain in strict sync
-  if (course && profile) {
-    const courseSlug = (course.slug || course.title || 'general').toLowerCase().trim();
-    const currentCourseIdStr = profile.enrolledCourseId?._id?.toString() || profile.enrolledCourseId?.toString();
-    const needsCourseUpdate = !currentCourseIdStr || currentCourseIdStr !== course._id.toString();
-    const needsDomainUpdate = profile.domain !== courseSlug;
-
-    if (needsCourseUpdate || needsDomainUpdate) {
-      profile.enrolledCourseId = course._id;
-      profile.domain = courseSlug;
-      await StudentProfile.updateOne(
-        { _id: profile._id },
-        { $set: { enrolledCourseId: course._id, domain: courseSlug } }
-      ).catch(() => {});
-    }
-  }
-
-  return course;
+  return course || null;
 }
 
 async function resolveCourseModules(course) {
@@ -150,7 +125,7 @@ exports.getMyDomain = async (req, res) => {
     let profile = await StudentProfile.findOne({ userId: req.user._id })
       .populate('enrolledCourseId', 'title slug description icon color durationWeeks totalHours')
       .populate('assignedTutorId', 'name email phone avatar')
-      .populate('batchId', 'name code batchType startDate endDate startTime endTime trainerId')
+      .populate('batchId', 'name code courseId batchType startDate endDate startTime endTime trainerId')
       .populate('previousCourses.courseId', 'title slug description icon color durationWeeks totalHours');
 
     if (!profile) {
@@ -529,31 +504,21 @@ exports.getModuleTasks = async (req, res) => {
     let tasks = await DomainTask.find({ moduleId, isActive: true }).sort({ order: 1 });
     const mod = await Module.findById(moduleId);
 
-    if ((!tasks || tasks.length === 0) && mod) {
-      const defaultTasks = [
-        { order: 1, title: `Task 1: ${mod.title} Overview & Setup`, diff: 'Easy', pts: 10, input: 'Start', output: 'Initialized' },
-        { order: 2, title: `Task 2: ${mod.title} Core Operations`, diff: 'Easy', pts: 10, input: '10 20', output: '30' },
-        { order: 3, title: `Task 3: ${mod.title} Practical Implementation`, diff: 'Medium', pts: 15, input: 'Sample', output: 'Processed Sample' }
-      ];
-      for (const tData of defaultTasks) {
-        await DomainTask.create({
-          moduleId: mod._id,
-          courseId: mod.courseId || mod._id,
-          domain: mod.domain,
-          title: tData.title,
-          description: `Practical exercise for ${mod.title}.`,
-          sampleInput: tData.input,
-          sampleOutput: tData.output,
-          expectedOutput: tData.output,
-          difficulty: tData.diff,
-          points: tData.pts,
-          order: tData.order,
-          isEnabled: true,
-          isActive: true,
-          testCases: [{ input: tData.input, expectedOutput: tData.output, isHidden: false }]
+    // Enforce authenticated student course assignment isolation
+    if (mod && mod.courseId && req.user?.role === 'student') {
+      const mCourseId = mod.courseId.toString();
+      const assignedIds = [
+        profile.courseId?._id?.toString() || profile.courseId?.toString(),
+        ...(profile.enrolledCourses || []).map(c => c.courseId?._id?.toString() || c.courseId?.toString() || c.toString()),
+        ...(profile.previousCourses || []).map(p => p.courseId?._id?.toString() || p.courseId?.toString())
+      ].filter(Boolean);
+
+      if (assignedIds.length > 0 && !assignedIds.includes(mCourseId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: this module belongs to another course.'
         });
       }
-      tasks = await DomainTask.find({ moduleId, isActive: true }).sort({ order: 1 });
     }
 
     const isCompletedCourse = profile.previousCourses?.some(p => {
@@ -614,16 +579,42 @@ exports.getModuleTasks = async (req, res) => {
         difficulty: task.difficulty || 'Easy',
         points: task.points || 10,
         taskType: task.taskType || 'coding',
+        subtitle: task.subtitle || '',
+        questionCategory: task.questionCategory || (task.evaluationMethod === 'conceptual' ? 'NON_CODING' : task.evaluationMethod === 'database_query' || task.compiler === 'mongodb' ? 'DATABASE_QUERY' : 'CODING'),
+        evaluationMethod: task.evaluationMethod || 'coding',
+        executionType: task.executionType || 'COMPILER',
+        workspaceType: task.workspaceType || 'CODE_COMPILER',
+        questionFormat: task.questionFormat || 'PRACTICAL',
+        learningObjective: task.learningObjective || '',
+        evaluationCriteria: task.evaluationCriteria || [],
+        maxMarks: task.maxMarks || 100,
+        verificationMethod: task.verificationMethod || 'automated_compiler',
+        designRequirements: task.designRequirements || [],
+        expectedDeliverables: task.expectedDeliverables || [],
+        requiredFigmaFeatures: task.requiredFigmaFeatures || [],
+        designRubric: task.designRubric || [],
+        compiler: task.compiler || '',
+        technology: task.technology || '',
+        practiceDatabase: task.practiceDatabase || null,
         order: task.order,
         isEnabled: !isModuleLocked,
         status,
         submittedCode: progress?.submittedCode || '',
-        testCases: (task.testCases || []).map(tc => ({
-          input: tc.input,
-          expectedOutput: tc.expectedOutput,
-          isHidden: false,
-          explanation: tc.explanation || ''
-        })),
+        submittedTextAnswer: progress?.submission?.textAnswer || '',
+        submittedFigmaUrl: progress?.submission?.figmaUrl || '',
+        submittedScreenshot: progress?.submission?.fileUrl || '',
+        creativeDraft: progress?.creativeWorkspace?.draftDocument || null,
+        creativeVersion: progress?.creativeWorkspace?.version || 1,
+        creativeLastSavedAt: progress?.creativeWorkspace?.lastSavedAt || null,
+        creativeHistory: progress?.creativeWorkspace?.history || [],
+        testCases: (task.testCases || [])
+          .filter(tc => !tc.isHidden)
+          .map(tc => ({
+            input: tc.input,
+            expectedOutput: tc.expectedOutput,
+            isHidden: false,
+            explanation: tc.explanation || ''
+          })),
         progress: progress || (isCompletedCourse ? { status: 'completed' } : null)
       };
     });
@@ -696,9 +687,59 @@ exports.runTaskCode = async (req, res) => {
     const task = await DomainTask.findById(taskId);
     if (!task) return res.status(404).json({ success: false, message: 'Task not found.' });
 
+    const isDatabaseQuery = task.questionCategory === 'DATABASE_QUERY' || task.evaluationMethod === 'database_query' || task.compiler === 'mongodb' || (language || '').toLowerCase() === 'mongodb';
+    const isMcqTask = task.taskType === 'mcq' || task.executionType === 'MCQ_QUIZ' || task.evaluationMethod === 'mcq' || (Array.isArray(task.options) && task.options.length === 4);
+    const isNonCoding = isMcqTask || task.questionCategory === 'NON_CODING' || task.evaluationMethod === 'conceptual';
+
+    if (isMcqTask) {
+      const selectedOption = String(req.body.selectedOption || textAnswer || '').trim().toUpperCase();
+      if (!['A', 'B', 'C', 'D'].includes(selectedOption)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select one answer option (A, B, C, or D) before submitting.'
+        });
+      }
+
+      const correctOption = String(task.correctOption || 'A').trim().toUpperCase();
+      const isCorrect = selectedOption === correctOption;
+      const maxMarks = task.maxMarks || 100;
+      const marksObtained = isCorrect ? maxMarks : 0;
+      earnedPoints = isCorrect ? (task.points || 10) : 0;
+      isCompleted = isCorrect;
+
+      progress.submission = {
+        textAnswer: selectedOption,
+        submittedAt: new Date()
+      };
+
+      evaluation = {
+        success: true,
+        isMcq: true,
+        allPassed: isCorrect,
+        isCorrect,
+        selectedOption,
+        ...(isCorrect ? { correctOption, explanation: task.explanation || '' } : {}),
+        passedTests: isCorrect ? 1 : 0,
+        totalTests: 1,
+        percentage: isCorrect ? 100 : 0,
+        marksObtained,
+        maxMarks,
+        finalStatus: isCorrect ? 'Correct' : 'Incorrect',
+        feedback: isCorrect
+          ? `Correct! Option ${selectedOption} is right.`
+          : 'Incorrect Answer.',
+        testResults: []
+      };
+    } else if (isNonCoding) {
+      return res.status(400).json({
+        success: false,
+        message: 'This is a non-coding conceptual question. Please submit your text answer directly.'
+      });
+    }
+
     // STRICT BACKEND SECURITY VALIDATION: Check if student has access to this language
-    const langToValidate = language || task.domain;
-    const isAllowed = await validateStudentLanguageAccess(req.user, langToValidate);
+    const langToValidate = isDatabaseQuery ? 'mongodb' : (language || task.domain);
+    const isAllowed = isDatabaseQuery ? true : await validateStudentLanguageAccess(req.user, langToValidate);
     if (!isAllowed) {
       return res.status(403).json({
         success: false,
@@ -725,13 +766,23 @@ exports.runTaskCode = async (req, res) => {
       }];
     }
 
-    const { evaluatePracticalCode } = require('../services/practicalCodeRunner');
-    const result = await evaluatePracticalCode({
-      code,
-      language: language || task.domain,
-      domain: task.domain,
-      testCases: testCasesToRun
-    });
+    let result;
+    if (isDatabaseQuery) {
+      const { evaluateMongoTestCases } = require('../services/mongoSandbox');
+      result = evaluateMongoTestCases({
+        query: code,
+        practiceDatabase: task.practiceDatabase || {},
+        testCases: testCasesToRun
+      });
+    } else {
+      const { evaluatePracticalCode } = require('../services/practicalCodeRunner');
+      result = await evaluatePracticalCode({
+        code,
+        language: language || task.domain,
+        domain: task.domain,
+        testCases: testCasesToRun
+      });
+    }
 
     // Save student's active code and test results in progress
     await StudentDomainProgress.findOneAndUpdate(
@@ -772,14 +823,18 @@ exports.runTaskCode = async (req, res) => {
 exports.submitTask = async (req, res) => {
   try {
     const { taskId } = req.params;
-    const { code, language, textAnswer, githubUrl, fileUrl } = req.body;
+    const { code, language, textAnswer, figmaUrl, githubUrl, fileUrl, studioDocument } = req.body;
 
     const task = await DomainTask.findById(taskId);
     if (!task) return res.status(404).json({ success: false, message: 'Task not found.' });
 
+    const isDatabaseQuery = task.questionCategory === 'DATABASE_QUERY' || task.evaluationMethod === 'database_query' || task.compiler === 'mongodb' || (language || '').toLowerCase() === 'mongodb';
+    const isMcqTask = task.taskType === 'mcq' || task.executionType === 'MCQ_QUIZ' || task.evaluationMethod === 'mcq' || (Array.isArray(task.options) && task.options.length === 4);
+    const isNonCoding = isMcqTask || task.questionCategory === 'NON_CODING' || task.evaluationMethod === 'conceptual';
+
     // STRICT BACKEND SECURITY VALIDATION: Check if student has access to this language
-    const langToValidate = language || task.domain;
-    const isAllowed = await validateStudentLanguageAccess(req.user, langToValidate);
+    const langToValidate = isDatabaseQuery ? 'mongodb' : (isNonCoding ? 'conceptual' : (language || task.domain));
+    const isAllowed = (isDatabaseQuery || isNonCoding) ? true : await validateStudentLanguageAccess(req.user, langToValidate);
     if (!isAllowed) {
       return res.status(403).json({
         success: false,
@@ -812,7 +867,140 @@ exports.submitTask = async (req, res) => {
     let earnedPoints = 0;
     let isCompleted = false;
 
-    if (code && typeof code === 'string') {
+    if (isMcqTask) {
+      const selectedOption = String(req.body.selectedOption || textAnswer || '').trim().toUpperCase();
+      if (!['A', 'B', 'C', 'D'].includes(selectedOption)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select one answer option (A, B, C, or D) before submitting.'
+        });
+      }
+
+      const correctOption = String(task.correctOption || 'A').trim().toUpperCase();
+      const isCorrect = selectedOption === correctOption;
+      const maxMarks = task.maxMarks || 100;
+      const marksObtained = isCorrect ? maxMarks : 0;
+      earnedPoints = isCorrect ? (task.points || 10) : 0;
+      isCompleted = isCorrect;
+
+      progress.submission = {
+        textAnswer: selectedOption,
+        submittedAt: new Date()
+      };
+
+      evaluation = {
+        success: true,
+        isMcq: true,
+        allPassed: isCorrect,
+        isCorrect,
+        selectedOption,
+        ...(isCorrect ? { correctOption, explanation: task.explanation || '' } : {}),
+        passedTests: isCorrect ? 1 : 0,
+        totalTests: 1,
+        percentage: isCorrect ? 100 : 0,
+        marksObtained,
+        maxMarks,
+        finalStatus: isCorrect ? 'Correct' : 'Incorrect',
+        feedback: isCorrect
+          ? `Correct! Option ${selectedOption} is right.`
+          : 'Incorrect Answer.',
+        testResults: []
+      };
+    } else if (isNonCoding) {
+      const answerStr = String(textAnswer || code || '').trim();
+      const hasExternalLink = Boolean(figmaUrl && String(figmaUrl).trim().length > 8);
+      const hasAttachment = Boolean(fileUrl && String(fileUrl).trim().length > 0);
+      const studioElementCount = Array.isArray(studioDocument?.pages)
+        ? studioDocument.pages.reduce((sum, p) => sum + (Array.isArray(p.elements) ? p.elements.length : 0), 0)
+        : 0;
+      const studioSectionCount = Array.isArray(studioDocument?.sections)
+        ? studioDocument.sections.filter(s => s?.content && s.content.trim().length > 5).length
+        : 0;
+
+      if ((!answerStr || answerStr.length < 10) && !hasExternalLink && !hasAttachment && studioElementCount < 1 && studioSectionCount < 1) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please add workspace elements/sections in SQ Creative Studio, write a rationale (10+ chars), or attach a project link/file before submitting.'
+        });
+      }
+
+      const { evaluateCreativeSubmission } = require('../services/creativeStudioEngine');
+      const studioEval = evaluateCreativeSubmission({
+        task,
+        studioDocument,
+        textAnswer: answerStr,
+        externalUrl: figmaUrl,
+        attachmentUrl: fileUrl
+      });
+
+      const nextVer = (progress.creativeWorkspace?.version || 0) + 1;
+      const existingHistory = Array.isArray(progress.creativeWorkspace?.history) ? progress.creativeWorkspace.history : [];
+      progress.creativeWorkspace = {
+        workspaceType: task.workspaceType || task.executionType || 'SQ_CREATIVE_STUDIO',
+        draftDocument: studioDocument || progress.creativeWorkspace?.draftDocument || null,
+        lastSavedAt: new Date(),
+        version: nextVer,
+        history: [
+          ...existingHistory.slice(-14),
+          {
+            version: nextVer,
+            workspaceType: task.workspaceType || task.executionType || 'SQ_CREATIVE_STUDIO',
+            documentSnapshot: studioDocument || null,
+            textAnswer: answerStr,
+            externalUrl: figmaUrl || '',
+            attachmentUrl: fileUrl || '',
+            evaluation: studioEval,
+            savedAt: new Date()
+          }
+        ]
+      };
+      progress.submission = {
+        textAnswer: answerStr,
+        fileUrl: fileUrl || '',
+        githubUrl: githubUrl || '',
+        figmaUrl: figmaUrl || '',
+        submittedAt: new Date()
+      };
+
+      evaluation = {
+        success: true,
+        allPassed: studioEval.passed,
+        passedTests: studioEval.passed ? 1 : 0,
+        totalTests: 1,
+        percentage: studioEval.percentage,
+        marksObtained: studioEval.marksObtained,
+        maxMarks: studioEval.maxMarks,
+        criterionMarks: studioEval.criterionMarks,
+        completedRequirements: studioEval.completedRequirements,
+        missingRequirements: studioEval.missingRequirements,
+        improvementSuggestions: studioEval.improvementSuggestions,
+        finalStatus: studioEval.finalStatus,
+        feedback: studioEval.feedback,
+        testResults: []
+      };
+      if (studioEval.passed) {
+        isCompleted = true;
+        earnedPoints = Math.max(1, Math.round(((task.points || 10) * studioEval.percentage) / 100));
+      }
+    } else if (isDatabaseQuery && code && typeof code === 'string') {
+      const allTestCases = (task.testCases && task.testCases.length > 0)
+        ? task.testCases
+        : [{ input: '', expectedOutput: task.sampleOutput || task.expectedOutput || '', isHidden: false }];
+      const { evaluateMongoTestCases } = require('../services/mongoSandbox');
+      evaluation = evaluateMongoTestCases({
+        query: code,
+        practiceDatabase: task.practiceDatabase || {},
+        testCases: allTestCases
+      });
+      progress.submittedCode = code;
+      progress.language = 'mongodb';
+      progress.testCasesPassed = evaluation.passedTests;
+      progress.totalTestCases = evaluation.totalTests;
+      if (evaluation.allPassed) {
+        isCompleted = true;
+        earnedPoints = task.points;
+      }
+    } else if (code && typeof code === 'string') {
       const allTestCases = (task.testCases && task.testCases.length > 0)
         ? task.testCases
         : [{ input: task.sampleInput || '', expectedOutput: task.sampleOutput || task.expectedOutput || '', isHidden: false }];
@@ -871,6 +1059,7 @@ exports.submitTask = async (req, res) => {
 
     progress.submission = {
       textAnswer: textAnswer || '',
+      figmaUrl: figmaUrl || '',
       githubUrl: githubUrl || '',
       fileUrl: fileUrl || '',
       submittedAt: new Date()
@@ -921,6 +1110,122 @@ exports.submitTask = async (req, res) => {
 // GET /api/domain/modules/:moduleId/questions
 // Dedicated Module Practice Questions
 // ─────────────────────────────────────────────
+exports.getTaskById = async (req, res) => {
+  try {
+    const { taskId } = req.params;
+    const task = await DomainTask.findById(taskId).lean();
+    if (!task) {
+      return res.status(404).json({ success: false, message: 'Assignment not found.' });
+    }
+
+    const mod = task.moduleId ? await Module.findById(task.moduleId).lean() : null;
+    const profile = await StudentProfile.findOne({ userId: req.user._id }).lean();
+
+    if (task.courseId && req.user?.role === 'student' && profile) {
+      const mCourseId = String(task.courseId);
+      const assignedIds = [
+        profile.courseId?._id?.toString() || profile.courseId?.toString(),
+        ...(profile.enrolledCourses || []).map(c => c.courseId?._id?.toString() || c.courseId?.toString() || c.toString()),
+        ...(profile.previousCourses || []).map(p => p.courseId?._id?.toString() || p.courseId?.toString())
+      ].filter(Boolean);
+      if (assignedIds.length > 0 && !assignedIds.includes(mCourseId)) {
+        return res.status(403).json({ success: false, message: 'Access denied: this assignment belongs to another course.' });
+      }
+    }
+
+    const progress = await StudentDomainProgress.findOne({ studentId: req.user._id, domainTaskId: taskId }).lean();
+    const modStatusDoc = task.moduleId ? await StudentModuleStatus.findOne({ studentId: req.user._id, moduleId: task.moduleId }).lean() : null;
+    const isLocked = modStatusDoc?.status === 'not_started';
+
+    return res.json({
+      success: true,
+      data: {
+        ...task,
+        moduleTitle: mod?.title || 'Module',
+        isLocked,
+        status: isLocked ? 'locked' : (progress?.status || 'available'),
+        submittedTextAnswer: progress?.submission?.textAnswer || '',
+        submittedScreenshot: progress?.submission?.fileUrl || '',
+        creativeDraft: progress?.creativeWorkspace?.draftDocument || null,
+        creativeVersion: progress?.creativeWorkspace?.version || 1,
+        creativeLastSavedAt: progress?.creativeWorkspace?.lastSavedAt || null,
+        creativeHistory: progress?.creativeWorkspace?.history || []
+      }
+    });
+  } catch (err) {
+    console.error('getTaskById error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+exports.saveCreativeDraft = async (req, res) => {
+  try {
+    const { taskId } = req.params;
+    const { studioDocument, textAnswer, figmaUrl, fileUrl } = req.body;
+
+    const task = await DomainTask.findById(taskId);
+    if (!task) return res.status(404).json({ success: false, message: 'Task not found.' });
+
+    let progress = await StudentDomainProgress.findOne({ studentId: req.user._id, domainTaskId: taskId });
+    if (!progress) {
+      progress = new StudentDomainProgress({
+        studentId: req.user._id,
+        domainTaskId: taskId,
+        moduleId: task.moduleId,
+        courseId: task.courseId,
+        domain: task.domain,
+        status: 'in_progress'
+      });
+    }
+
+    const nextVer = (progress.creativeWorkspace?.version || 0) + 1;
+    const existingHistory = Array.isArray(progress.creativeWorkspace?.history) ? progress.creativeWorkspace.history : [];
+    const now = new Date();
+
+    progress.creativeWorkspace = {
+      workspaceType: task.workspaceType || task.executionType || 'SQ_CREATIVE_STUDIO',
+      draftDocument: studioDocument || null,
+      lastSavedAt: now,
+      version: nextVer,
+      history: [
+        ...existingHistory.slice(-14),
+        {
+          version: nextVer,
+          workspaceType: task.workspaceType || task.executionType || 'SQ_CREATIVE_STUDIO',
+          documentSnapshot: studioDocument || null,
+          textAnswer: String(textAnswer || ''),
+          externalUrl: String(figmaUrl || ''),
+          attachmentUrl: String(fileUrl || ''),
+          savedAt: now
+        }
+      ]
+    };
+
+    if (textAnswer !== undefined || figmaUrl !== undefined || fileUrl !== undefined) {
+      progress.submission = {
+        ...(progress.submission || {}),
+        textAnswer: textAnswer !== undefined ? String(textAnswer) : (progress.submission?.textAnswer || ''),
+        figmaUrl: figmaUrl !== undefined ? String(figmaUrl) : (progress.submission?.figmaUrl || ''),
+        fileUrl: fileUrl !== undefined ? String(fileUrl) : (progress.submission?.fileUrl || '')
+      };
+    }
+
+    await progress.save();
+    return res.json({
+      success: true,
+      message: 'Draft saved to SQ Creative Studio.',
+      data: {
+        version: nextVer,
+        lastSavedAt: now,
+        history: progress.creativeWorkspace.history
+      }
+    });
+  } catch (err) {
+    console.error('saveCreativeDraft error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 exports.getModuleQuestions = async (req, res) => {
   try {
     const { moduleId } = req.params;

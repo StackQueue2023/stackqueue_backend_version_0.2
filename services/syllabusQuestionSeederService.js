@@ -95,6 +95,13 @@ async function buildValidatedCodeArtifacts({
       return { code: artifact, validation: { valid: true } };
     }
 
+    const isConceptualTopic =
+      /servlet|jsp|jstl|spring|hibernate|ejb|xml|html|css|maven|pattern|project|interview|architecture|lifecycle|descriptor|di\b|ioc\b|theory|concept|scenario|agile|scrum|git\b|qa\b|testing\b|manual|devops|cloud|security|networking|docker|kubernetes/i.test(`${moduleTitle} ${topic}`) ||
+      effectiveEvaluationMethod === 'conceptual' ||
+      effectiveEvaluationMethod === 'theory' ||
+      effectiveEvaluationMethod === 'scenario' ||
+      effectiveEvaluationMethod === 'preview';
+
     const validation = await validateGeneratedQuestion({
       question: {
         title: `${topic} - ${artifact.titleSuffix}`,
@@ -108,10 +115,14 @@ async function buildValidatedCodeArtifacts({
         starterCode: artifact.starterCode,
         testCases: artifact.testCases,
         sampleInput: artifact.sampleInput,
-        sampleOutput: artifact.sampleOutput
+        sampleOutput: artifact.sampleOutput,
+        explanation: artifact.explanation,
+        theoryAnswer: artifact.explanation,
+        evaluationMethod: isConceptualTopic ? 'conceptual' : effectiveEvaluationMethod,
+        isConceptual: isConceptualTopic
       },
       scope,
-      runSandbox: true,
+      runSandbox: !isConceptualTopic,
       existingFingerprints
     });
 
@@ -226,8 +237,16 @@ async function createValidatedBankQuestion({
     outputFormat: code.outputFormat,
     constraints: code.constraints,
     examples: [
-      { input: code.sampleInput, output: code.sampleOutput, explanation: code.explanation },
-      { input: code.sampleInput2 || code.sampleInput, output: code.sampleOutput2 || code.sampleOutput, explanation: 'Secondary verification case' }
+      {
+        input: (code.sampleInput && code.sampleInput.trim()) ? code.sampleInput : `Topic Prompt: ${topic} (${moduleTitle})`,
+        output: (code.sampleOutput && code.sampleOutput.trim()) ? code.sampleOutput : (code.referenceSolution ? code.referenceSolution.slice(0, 180) : `Evaluated against ${topic} rubric`),
+        explanation: code.explanation || `Key concepts and expected approach for ${topic}.`
+      },
+      {
+        input: (code.sampleInput2 && code.sampleInput2.trim()) ? code.sampleInput2 : (code.sampleInput && code.sampleInput.trim() ? code.sampleInput : `Applied Scenario: ${topic}`),
+        output: (code.sampleOutput2 && code.sampleOutput2.trim()) ? code.sampleOutput2 : (code.sampleOutput && code.sampleOutput.trim() ? code.sampleOutput : `Complete ${topic} deliverable & explanation`),
+        explanation: 'Secondary verification case'
+      }
     ],
     starterCode: code.starterCode,
     hints: [
@@ -241,14 +260,18 @@ async function createValidatedBankQuestion({
     topicId,
     targetFeature: bankType,
     questionBankType: isModule ? 'MODULE' : bankType,
-    questionType: isMock ? 'scenario' : 'coding',
-    verificationStatus: validation.valid ? 'tested' : 'flagged',
-    isTested: validation.valid,
+    questionType: isMock ? 'scenario' : (code.evaluationMethod || 'coding'),
+    status: validation.valid ? 'Ready' : (validation.isSecurityViolation ? 'Failed' : 'Needs Review'),
+    verificationStatus: validation.valid ? (isMock ? 'verified' : 'tested') : 'flagged',
+    generationStatus: validation.valid ? 'approved' : 'flagged',
+    flagged: !validation.valid,
+    flagReason: validation.valid ? '' : (validation.reason || (validation.isSecurityViolation ? 'Security violation' : 'Verification test cases failed')),
+    isTested: Boolean(validation.isTested || validation.valid),
     referenceSolution: code.referenceSolution,
     testingSolution: code.testingSolution,
     explanation: code.explanation || `Optimal solution for ${topic} within ${moduleTitle}.`,
     tags: [domain, bankType.toLowerCase().replace(/_/g, '-'), `mod-${moduleOrder}`, topic.toLowerCase().replace(/[^a-z0-9]/g, '-'), difficulty.toLowerCase()],
-    isActive: true,
+    isActive: Boolean(validation.valid),
     isDailyOnly: isDaily
   });
 

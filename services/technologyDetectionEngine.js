@@ -6,7 +6,33 @@
  */
 
 const TECHNOLOGY_DEFINITIONS = [
+  // ── 0. UI/UX & Design Technologies (Non-Coding) ──
+  {
+    name: 'Figma',
+    match: /\b(figma|ui\s*\/?\s*ux|ui\s+design|ux\s+design|wirefram(?:e|ing|es)|auto\s*layout|prototyp(?:e|ing)|bezier|pen\s+tool|design\s+system|user\s+persona|user\s+research|journey\s+map|usability\s+testing|blend\s+modes?|microinteractions?)\b/i,
+    language: 'figma',
+    compiler: 'DESIGN_WORKSPACE',
+    compilerId: 'figma',
+    evaluationMethod: 'conceptual'
+  },
+
   // ── 1. Web & Frontend Technologies ──
+  {
+    name: 'Angular',
+    match: /\b(angular|typescript|@component|@injectable|ngmodule|directives?|pipes?|rxjs|observables?|routerlink|router-outlet|ngfor|ngif|ngmodel|reactive\s+forms?)\b/i,
+    language: 'javascript',
+    compiler: 'JavaScript (Node.js)',
+    compilerId: 'javascript',
+    evaluationMethod: 'coding'
+  },
+  {
+    name: 'TypeScript',
+    match: /\b(typescript|tsc|interfaces?|type\s+aliases?|generics?|decorators?|enums?|union\s+types?|type\s+guards?|namespaces?|tsconfig)\b/i,
+    language: 'javascript',
+    compiler: 'JavaScript (Node.js)',
+    compilerId: 'javascript',
+    evaluationMethod: 'coding'
+  },
   {
     name: 'HTML',
     match: /\b(html|html5|semantic\s+tags?|doctype|headings?|paragraph|anchor|form\s+elements?|wcag|accessibility|screen\s+reader|aria)\b/i,
@@ -57,14 +83,32 @@ const TECHNOLOGY_DEFINITIONS = [
   },
   {
     name: 'MongoDB',
-    match: /\b(mongodb|mongoose|nosql|document\s+database|bson|crud|collection|schema\s+validation|aggregate|atlas)\b/i,
-    language: 'javascript',
-    compiler: 'JavaScript (Node.js)',
-    compilerId: 'javascript',
+    match: /\b(mongodb|mongoose|nosql|document\s+database|bson|mql|collection|collections|schema\s+validation|aggregation\s+pipeline|atlas)\b/i,
+    language: 'mongodb',
+    compiler: 'MongoDB Query Playground',
+    compilerId: 'mongodb',
+    evaluationMethod: 'database_query'
+  },
+
+  // ── 2. C & C++ Technologies ──
+  {
+    name: 'C++',
+    match: /(?:c\+\+|(?:\b(?:cpp|stl|vector|std::|templates?|virtual\s+functions?|operator\s+overloading|namespaces?|references?|destructors?)\b))/i,
+    language: 'cpp',
+    compiler: 'C++ (GCC)',
+    compilerId: 'cpp',
+    evaluationMethod: 'coding'
+  },
+  {
+    name: 'C Language',
+    match: /\b(c\s+language|malloc|calloc|free|pointers?|structures?|struct|union|header\s+files?|stdio\.h|pointers\s+arithmetic)\b/i,
+    language: 'cpp',
+    compiler: 'C++ (GCC)',
+    compilerId: 'cpp',
     evaluationMethod: 'coding'
   },
 
-  // ── 2. Java Enterprise & Full Stack Technologies ──
+  // ── 3. Java Enterprise & Full Stack Technologies ──
   {
     name: 'Spring Boot',
     match: /\b(spring\s*boot|spring\s+mvc|spring\s+data|restcontroller|autowired|dependency\s+injection|applicationcontext|microservices?|actuator)\b/i,
@@ -99,7 +143,7 @@ const TECHNOLOGY_DEFINITIONS = [
   },
   {
     name: 'Core Java',
-    match: /\b(java|jvm|jdk|jre|classloader|scanner|oop|inheritance|polymorphism|encapsulation|abstract|interface|collections?|arraylist|hashmap|multithreading|threads?|exceptions?|generics?|lambda|stream\s+api)\b/i,
+    match: /\b(java|jvm|jdk|jre|classloader|scanner|arraylist|hashmap|multithreading|stream\s+api)\b/i,
     language: 'java',
     compiler: 'Java (JDK 22)',
     compilerId: 'java',
@@ -174,31 +218,13 @@ const TECHNOLOGY_DEFINITIONS = [
     evaluationMethod: 'coding'
   },
 
-  // ── 5. C & C++ Technologies ──
-  {
-    name: 'C++',
-    match: /\b(c\+\+|cpp|stl|vector|std::|templates?|virtual\s+functions?|polymorphism|operator\s+overloading|namespaces?|references?|destructors?)\b/i,
-    language: 'cpp',
-    compiler: 'C++ (GCC)',
-    compilerId: 'cpp',
-    evaluationMethod: 'coding'
-  },
-  {
-    name: 'C Language',
-    match: /\b(c\s+language|malloc|calloc|free|pointers?|structures?|struct|union|header\s+files?|stdio\.h|pointers\s+arithmetic)\b/i,
-    language: 'cpp',
-    compiler: 'C++ (GCC)',
-    compilerId: 'cpp',
-    evaluationMethod: 'coding'
-  },
-
-  // ── 6. Database & SQL Technologies ──
+  // ── 5. Database & SQL Technologies ──
   {
     name: 'SQL',
     match: /\b(sql|mysql|postgresql|sqlite|relational\s+database|ddl|dml|queries|joins?|inner\s+join|left\s+join|group\s+by|having|aggregate\s+functions?|primary\s+key|foreign\s+key|indexes?|transactions?)\b/i,
-    language: 'javascript',
-    compiler: 'JavaScript (Node.js)',
-    compilerId: 'javascript',
+    language: 'sql',
+    compiler: 'SQL (SQLite In-Memory)',
+    compilerId: 'sql',
     evaluationMethod: 'coding'
   }
 ];
@@ -226,6 +252,24 @@ function detectTechnology(param1 = '', param2 = '', param3 = '', param4 = '') {
     domainKey = param4 || '';
   }
 
+  // 1. Content-first priority: check specific technology from actual module/topic content
+  const contentText = `${topic} ${moduleTitle}`.trim().toLowerCase();
+  if (contentText) {
+    for (const def of TECHNOLOGY_DEFINITIONS) {
+      if (def.match.test(contentText)) {
+        return {
+          name: def.name,
+          technology: def.name,
+          language: def.language,
+          primaryLanguage: def.language,
+          compiler: def.compiler,
+          compilerId: def.compilerId,
+          evaluationMethod: def.evaluationMethod
+        };
+      }
+    }
+  }
+
   const combinedText = `${topic} ${moduleTitle} ${courseTitle} ${domainKey}`.toLowerCase();
   const dNorm = (domainKey || courseTitle || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -235,15 +279,17 @@ function detectTechnology(param1 = '', param2 = '', param3 = '', param4 = '') {
       (dNorm.includes('selenium') && (a.name.includes('Selenium') || a.name.includes('TestNG') || a.name.includes('Cucumber'))) ||
       (dNorm.includes('java') && !dNorm.includes('script') && a.language === 'java') ||
       (dNorm.includes('python') && a.language === 'python') ||
+      ((dNorm.includes('sql') || dNorm.includes('database')) && a.language === 'sql') ||
       ((dNorm.includes('femn') || dNorm.includes('react') || dNorm.includes('web')) && a.language === 'javascript') ||
-      ((dNorm.includes('cpp') || dNorm.includes('c++')) && a.language === 'cpp')
+      ((dNorm.includes('cpp') || dNorm.includes('c++') || dNorm === 'c' || dNorm.includes('clanguage')) && a.language === 'cpp')
     );
     const bMatch = (
       (dNorm.includes('selenium') && (b.name.includes('Selenium') || b.name.includes('TestNG') || b.name.includes('Cucumber'))) ||
       (dNorm.includes('java') && !dNorm.includes('script') && b.language === 'java') ||
       (dNorm.includes('python') && b.language === 'python') ||
+      ((dNorm.includes('sql') || dNorm.includes('database')) && b.language === 'sql') ||
       ((dNorm.includes('femn') || dNorm.includes('react') || dNorm.includes('web')) && b.language === 'javascript') ||
-      ((dNorm.includes('cpp') || dNorm.includes('c++')) && b.language === 'cpp')
+      ((dNorm.includes('cpp') || dNorm.includes('c++') || dNorm === 'c' || dNorm.includes('clanguage')) && b.language === 'cpp')
     );
     if (aMatch && !bMatch) return -1;
     if (!aMatch && bMatch) return 1;
@@ -301,7 +347,31 @@ function detectTechnology(param1 = '', param2 = '', param3 = '', param4 = '') {
     };
   }
 
-  if (dNorm.includes('cpp') || dNorm.includes('c++')) {
+  if (dNorm.includes('mongo') || dNorm.includes('nosql')) {
+    return {
+      name: 'MongoDB',
+      technology: 'MongoDB',
+      language: 'mongodb',
+      primaryLanguage: 'mongodb',
+      compiler: 'MongoDB Query Playground',
+      compilerId: 'mongodb',
+      evaluationMethod: 'database_query'
+    };
+  }
+
+  if (dNorm.includes('sql') || dNorm.includes('database') || dNorm.includes('rdbms')) {
+    return {
+      name: 'SQL',
+      technology: 'SQL',
+      language: 'sql',
+      primaryLanguage: 'sql',
+      compiler: 'SQL (SQLite In-Memory)',
+      compilerId: 'sql',
+      evaluationMethod: 'coding'
+    };
+  }
+
+  if (dNorm.includes('cpp') || dNorm.includes('c++') || dNorm === 'c' || dNorm.includes('clanguage')) {
     return {
       name: 'C++',
       technology: 'C++',
@@ -396,9 +466,63 @@ function getStarterCodeForTechnology(technology, language, topic = '') {
   return `// Solution for: ${cleanTopic} (${technology})\nfunction solution() {\n    const str = prompt("");\n    // Implement ${technology} solution here\n    return str;\n}\n\nconst res = solution();\nconsole.log(res);\n`;
 }
 
+/**
+ * Intelligently classifies a question into NON_CODING, DATABASE_QUERY, or CODING
+ * based on the actual topic, subtitle, learning objective, and technology.
+ */
+function classifyQuestionCategory({
+  topic = '',
+  subtitle = '',
+  moduleTitle = '',
+  technology = '',
+  evaluationMethod = '',
+  taskType = '',
+  problemStatement = ''
+} = {}) {
+  const techNorm = String(technology || '').toLowerCase();
+  const evalNorm = String(evaluationMethod || '').toLowerCase();
+  const text = `${topic} ${subtitle} ${moduleTitle} ${problemStatement}`.toLowerCase();
+
+  // 0. UI/UX Design (Figma) is ALWAYS NON_CODING
+  if (techNorm.includes('figma') || techNorm.includes('ui/ux') || techNorm.includes('uiux') || techNorm.includes('ui ux')) {
+    return 'NON_CODING';
+  }
+
+  // 1. Explicit conceptual / theory / non-coding indicators (e.g., Introduction to NoSQL, Architecture, Comparison, Definitions)
+  const isConceptualTopic = /\b(introduction\s+to|overview|fundamentals|architecture|comparison|vs\.?|difference\s+between|advantages|disadvantages|benefits|use\s+cases|characteristics|cap\s+theorem|acid\s+vs\s+base|concept\s+primer|definition|theory|lifecycle|principles)\b/i.test(text);
+  const hasExplicitCodingAction = /\b(write\s+a\s+(?:program|function|script|class)|implement|debug|code\s+editor|compile|stdin|stdout|find\s+query|insertone|updateone|deleteone|aggregate|select\s+from)\b/i.test(text);
+
+  if (evalNorm === 'conceptual' || evalNorm === 'scenario' || String(taskType).toLowerCase() === 'reading') {
+    return 'NON_CODING';
+  }
+
+  const isExplicitProgrammingLang = ['java', 'python', 'cpp', 'c', 'javascript', 'typescript', 'react', 'angular'].some(l => techNorm.includes(l));
+  const isCodingTaskType = ['coding', 'practical', 'challenge'].includes(String(taskType).toLowerCase());
+
+  if (isConceptualTopic && !hasExplicitCodingAction && !(isExplicitProgrammingLang && isCodingTaskType)) {
+    return 'NON_CODING';
+  }
+
+  // 2. Database Query indicators (MongoDB / NoSQL practical operations, CRUD, queries, aggregation)
+  const isMongoOrNoSql = techNorm.includes('mongo') || techNorm.includes('nosql') || /\b(mongodb|mql|nosql|bson|aggregation\s+pipeline)\b/i.test(text) || (!isExplicitProgrammingLang && /\bcollections?\b/i.test(text));
+  const isDbPractical = /\b(crud|find|insert|update|delete|query|queries|aggregate|aggregation|indexing|index|filter|projection|sort|limit|sql|select|join|group\s+by)\b/i.test(text);
+
+  if (evalNorm === 'database_query' || evalNorm === 'query' || (isMongoOrNoSql && isDbPractical)) {
+    return 'DATABASE_QUERY';
+  }
+
+  // If MongoDB / NoSQL topic is neither explicit query nor coding, classify conceptual intro as NON_CODING, else DATABASE_QUERY
+  if (isMongoOrNoSql) {
+    return isConceptualTopic ? 'NON_CODING' : 'DATABASE_QUERY';
+  }
+
+  return 'CODING';
+}
+
 module.exports = {
   TECHNOLOGY_DEFINITIONS,
   detectTechnology,
   detectIntegrationChallenge,
-  getStarterCodeForTechnology
+  getStarterCodeForTechnology,
+  classifyQuestionCategory
 };
