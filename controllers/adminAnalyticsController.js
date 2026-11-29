@@ -855,7 +855,7 @@ exports.getCollegeTrainingAnalytics = async (req, res) => {
         startDate: b.startDate || b.createdAt,
         endDate: b.endDate || b.createdAt,
         enrolledStudents: batchStudentCount,
-        attendanceRate: 95,
+        attendanceRate: 0,
         agreedFee: 0,
         paidFee: 0,
         status: b.status || 'Active'
@@ -879,9 +879,9 @@ exports.getCollegeTrainingAnalytics = async (req, res) => {
         trainingName: primaryCourse?.courseTitle || s.batch?.name || 'College Training',
         batchName: s.batch?.name || 'College Batch',
         department: s.department || 'Engineering',
-        trainingProgress: primaryCourse?.progressPercentage || 92,
-        moduleCompletion: primaryCourse?.status === 'COMPLETED' ? '10 / 10 Modules' : '7 / 10 Modules',
-        attendance: 95,
+        trainingProgress: primaryCourse?.progressPercentage || 0,
+        moduleCompletion: primaryCourse?.status === 'COMPLETED' ? 'Completed' : 'In Progress',
+        attendance: 0,
         status: primaryCourse?.status === 'COMPLETED' ? 'Completed' : 'Active'
       };
     });
@@ -892,6 +892,7 @@ exports.getCollegeTrainingAnalytics = async (req, res) => {
         totalColleges,
         totalBatches,
         totalStudents,
+        attendanceRate: 0,
         financials: { totalAgreed: 0, totalPaid: 0, totalPending: 0 },
         collegeDistribution: analytics.collegeDistribution.map(c => ({
           name: c.collegeName,

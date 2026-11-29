@@ -311,8 +311,108 @@ Module 5: Production Capstone Project
 }
 
 /**
+ * Native pure-Node PDF text extractor fallback (for serverless environments where pdf-parse worker/canvas fails).
+ * Decompresses FlateDecode streams with zlib and extracts text from Tj / TJ / hex operators.
+ */
+function extractPdfTextNative(buffer) {
+  const zlib = require('zlib');
+  if (!buffer || !Buffer.isBuffer(buffer)) return '';
+
+  const unescapePdfString = (str) => {
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      if (str[i] === '\\' && i + 1 < str.length) {
+        const next = str[i + 1];
+        if (next === 'n') { out += '\n'; i++; }
+        else if (next === 'r') { out += '\r'; i++; }
+        else if (next === 't') { out += '\t'; i++; }
+        else if (next === 'b') { out += '\b'; i++; }
+        else if (next === 'f') { out += '\f'; i++; }
+        else if (next === '(' || next === ')' || next === '\\') { out += next; i++; }
+        else if (/[0-7]/.test(next)) {
+          const oct = str.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)[0];
+          out += String.fromCharCode(parseInt(oct, 8));
+          i += oct.length;
+        } else {
+          out += next;
+          i++;
+        }
+      } else {
+        out += str[i];
+      }
+    }
+    return out;
+  };
+
+  const decodeHexPdfString = (hex) => {
+    const clean = hex.replace(/\s+/g, '');
+    if (!clean) return '';
+    const buf = Buffer.from(clean.length % 2 === 1 ? clean + '0' : clean, 'hex');
+    if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+      let s = '';
+      for (let i = 2; i + 1 < buf.length; i += 2) {
+        s += String.fromCharCode((buf[i] << 8) | buf[i + 1]);
+      }
+      return s;
+    }
+    return buf.toString('latin1');
+  };
+
+  const raw = buffer.toString('latin1');
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\n?endstream/g;
+  const extractedChunks = [];
+
+  let match;
+  while ((match = streamRegex.exec(raw)) !== null) {
+    const streamStr = match[1];
+    const streamBuf = Buffer.from(streamStr, 'latin1');
+    let content = '';
+    try {
+      content = zlib.inflateSync(streamBuf).toString('latin1');
+    } catch (_) {
+      try {
+        content = zlib.inflateRawSync(streamBuf).toString('latin1');
+      } catch (__) {
+        content = streamStr;
+      }
+    }
+
+    if (!content.includes('BT') && !content.includes('Tj') && !content.includes('TJ')) continue;
+
+    // Extract text tokens in order from BT...ET or whole stream
+    const opRegex = /\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")|\[((?:[^\[\]]|\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>)*)\]\s*TJ|<([0-9a-fA-F\s]+)>\s*Tj|\b(T\*|Td|TD|Tm|ET)\b/g;
+    let lineBuf = '';
+    let op;
+    while ((op = opRegex.exec(content)) !== null) {
+      if (op[1] !== undefined) {
+        lineBuf += unescapePdfString(op[1]);
+      } else if (op[2] !== undefined) {
+        const arr = op[2];
+        const elemRe = /\(((?:\\.|[^\\()])*)\)|<([0-9a-fA-F\s]+)>|(-?\d+(?:\.\d+)?)/g;
+        let el;
+        while ((el = elemRe.exec(arr)) !== null) {
+          if (el[1] !== undefined) lineBuf += unescapePdfString(el[1]);
+          else if (el[2] !== undefined) lineBuf += decodeHexPdfString(el[2]);
+          else if (el[3] !== undefined && Number(el[3]) < -120) lineBuf += ' ';
+        }
+      } else if (op[3] !== undefined) {
+        lineBuf += decodeHexPdfString(op[3]);
+      } else if (op[4]) {
+        if (lineBuf.trim()) {
+          extractedChunks.push(lineBuf.trim());
+          lineBuf = '';
+        }
+      }
+    }
+    if (lineBuf.trim()) extractedChunks.push(lineBuf.trim());
+  }
+
+  return extractedChunks.join('\n').trim();
+}
+
+/**
  * 1. Extract plain text from PDF buffer
- * Extracts clean, human-readable text using pdf-parse.
+ * Extracts clean, human-readable text using pdf-parse, with native zlib fallback.
  * Strictly performs line-by-line validation, rejecting PDF stream headers, binary noise,
  * and encrypted glyph artifacts.
  */
@@ -320,11 +420,11 @@ async function extractTextFromPdf(buffer) {
   if (!buffer || !Buffer.isBuffer(buffer)) return '';
   let rawExtracted = '';
 
-  // Strategy: Modern pdf-parse class constructor (v2+) or classic function
+  // Strategy 1: Modern pdf-parse class constructor (v2+) or classic function
   try {
     const pdfParseModule = require('pdf-parse');
     if (pdfParseModule && pdfParseModule.PDFParse) {
-      const parser = new pdfParseModule.PDFParse({ data: buffer });
+      const parser = new pdfParseModule.PDFParse({ data: buffer, verbosity: 0 });
       const res = await parser.getText();
       let txt = '';
       if (res && Array.isArray(res.pages) && res.pages.length > 0) {
@@ -344,7 +444,16 @@ async function extractTextFromPdf(buffer) {
       if (data && data.text) rawExtracted = data.text.trim();
     }
   } catch (err) {
-    console.warn('[PDFParse extraction error]:', err.message);
+    console.warn('[PDFParse extraction error, trying native fallback]:', err.message);
+  }
+
+  // Strategy 2: Native pure-Node zlib stream text extraction fallback
+  if (!rawExtracted || !rawExtracted.trim()) {
+    try {
+      rawExtracted = extractPdfTextNative(buffer);
+    } catch (nativeErr) {
+      console.warn('[Native PDF extraction error]:', nativeErr.message);
+    }
   }
 
   if (!rawExtracted || !rawExtracted.trim()) {
