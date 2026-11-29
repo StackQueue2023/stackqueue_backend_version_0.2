@@ -117,13 +117,18 @@ exports.getCommandCenterData = async (req, res) => {
 // GET /api/admin/stats
 exports.getAdminStats = async (req, res) => {
   try {
+    const InternshipStudent = require('../models/InternshipStudent');
+    const CollegeTrainingEnrollment = require('../models/CollegeTrainingEnrollment');
     // Run real-time data fetch and all count queries concurrently
     const [
       commandCenterData,
-      totalStudents,
+      totalCourseStudents,
+      totalInternshipStudents,
+      totalBatchStudents,
       totalTrainers,
       totalColleges,
       totalBatches,
+      totalCollegeBatches,
       totalChallenges,
       totalAttempts,
       passedAttempts,
@@ -131,10 +136,13 @@ exports.getAdminStats = async (req, res) => {
       batches
     ] = await Promise.all([
       getCommandCenterRealData(),
-      User.countDocuments({ role: 'student' }),
+      User.countDocuments({ role: 'student', studentType: { $in: ['LMS', 'BOTH'] } }),
+      InternshipStudent.countDocuments(),
+      CollegeTrainingEnrollment.countDocuments(),
       User.countDocuments({ role: { $in: ['trainer', 'tutor'] } }),
       College.countDocuments(),
       Batch.countDocuments(),
+      Batch.countDocuments({ batchType: 'COLLEGE_TRAINING' }),
       Challenge.countDocuments(),
       Attempt.countDocuments(),
       Attempt.countDocuments({ passed: true }),
@@ -151,10 +159,14 @@ exports.getAdminStats = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        totalStudents,
+        totalStudents: totalCourseStudents,
+        totalCourseStudents,
+        totalInternshipStudents,
+        totalBatchStudents,
         totalTrainers,
         totalColleges,
         totalBatches,
+        totalCollegeBatches,
         totalChallenges,
         totalAttempts,
         overallAccuracy: totalAttempts > 0 ? Math.round((passedAttempts / totalAttempts) * 100) : 100,
@@ -403,16 +415,69 @@ exports.updateCollege = async (req, res) => {
 exports.deleteCollege = async (req, res) => {
   try {
     const { id } = req.params;
-    const { force } = req.query;
+    const { force, preview } = req.query;
     const StudentProfile = require('../models/StudentProfile');
+    const Department = require('../models/Department');
+    const CollegeTraining = require('../models/CollegeTraining');
+    const CollegeTrainingEnrollment = require('../models/CollegeTrainingEnrollment');
+    const BatchDailyReport = require('../models/BatchDailyReport');
+    const DailyTrainingReport = require('../models/DailyTrainingReport');
+    const StudentAttendance = require('../models/StudentAttendance');
+    const TrainingTaskAssignment = require('../models/TrainingTaskAssignment');
+    const TrainingDailyPerformance = require('../models/TrainingDailyPerformance');
+    const TrainingWeeklySummary = require('../models/TrainingWeeklySummary');
+    const TrainingInterview = require('../models/TrainingInterview');
+    const InternshipStudent = require('../models/InternshipStudent');
 
     const college = await College.findById(id);
     if (!college) {
       return res.status(404).json({ success: false, message: 'Partner college not found.' });
     }
 
-    const batchCount = await Batch.countDocuments({ collegeId: id });
-    const studentCount = await StudentProfile.countDocuments({ collegeId: id });
+    const collegeBatches = await Batch.find({ collegeId: id }).select('_id studentIds batchType').lean();
+    const batchIds = collegeBatches.map(b => b._id);
+    const enrollmentDocs = await CollegeTrainingEnrollment.find({
+      $or: [{ collegeId: id }, { collegeTrainingBatchId: { $in: batchIds } }]
+    }).select('studentId').lean();
+    const profileDocs = await StudentProfile.find({ collegeId: id }).select('userId').lean();
+
+    const candidateIds = Array.from(new Set([
+      ...collegeBatches.flatMap(b => (b.studentIds || []).map(s => String(s))),
+      ...enrollmentDocs.map(e => String(e.studentId)),
+      ...profileDocs.map(p => String(p.userId))
+    ]));
+
+    // Protect students who also belong to LMS courses or Internships
+    const [lmsBatches, internMatches, lmsProfiles] = await Promise.all([
+      Batch.find({ batchType: { $ne: 'COLLEGE_TRAINING' }, studentIds: { $in: candidateIds } }).select('studentIds').lean(),
+      InternshipStudent.find({ userId: { $in: candidateIds } }).select('userId').lean(),
+      StudentProfile.find({ userId: { $in: candidateIds }, enrolledCourseId: { $ne: null } }).select('userId').lean()
+    ]);
+    const protectedSet = new Set([
+      ...lmsBatches.flatMap(b => (b.studentIds || []).map(s => String(s))),
+      ...internMatches.map(i => String(i.userId)),
+      ...lmsProfiles.map(p => String(p.userId))
+    ]);
+    const exclusiveStudentIds = candidateIds.filter(sid => !protectedSet.has(sid));
+
+    const departmentCount = await Department.countDocuments({ collegeId: id });
+    const batchCount = collegeBatches.length;
+    const studentCount = exclusiveStudentIds.length;
+    const enrollmentCount = enrollmentDocs.length;
+
+    if (preview === 'true') {
+      return res.json({
+        success: true,
+        preview: true,
+        impact: {
+          collegeName: college.name,
+          batches: batchCount,
+          students: studentCount,
+          enrollments: enrollmentCount,
+          departments: departmentCount
+        }
+      });
+    }
 
     if ((batchCount > 0 || studentCount > 0) && force !== 'true') {
       return res.status(400).json({
@@ -420,19 +485,38 @@ exports.deleteCollege = async (req, res) => {
         hasDependentRecords: true,
         batchCount,
         studentCount,
-        message: `Cannot delete '${college.name}'. It currently has ${batchCount} active training batch(es) and ${studentCount} assigned student(s). Reassign or remove dependent records first.`
+        message: `Cannot delete '${college.name}'. It currently has ${batchCount} active training batch(es) and ${studentCount} assigned student(s). Confirm force deletion to cascade delete all dependent records.`
       });
     }
 
-    await Batch.updateMany({ collegeId: id }, { $unset: { collegeId: "" } });
-    await StudentProfile.updateMany({ collegeId: id }, { $unset: { collegeId: "" } });
-    await TrainerProfile.updateMany({ assignedColleges: id }, { $pull: { assignedColleges: id } });
+    await Promise.all([
+      CollegeTrainingEnrollment.deleteMany({ $or: [{ collegeId: id }, { collegeTrainingBatchId: { $in: batchIds } }] }),
+      BatchDailyReport.deleteMany({ batchId: { $in: batchIds } }),
+      DailyTrainingReport.deleteMany({ batchId: { $in: batchIds } }),
+      StudentAttendance.deleteMany({ batchId: { $in: batchIds } }),
+      TrainingTaskAssignment.deleteMany({ batchId: { $in: batchIds } }),
+      TrainingDailyPerformance.deleteMany({ batchId: { $in: batchIds } }),
+      TrainingWeeklySummary.deleteMany({ batchId: { $in: batchIds } }),
+      TrainingInterview.deleteMany({ batchId: { $in: batchIds } }),
+      CollegeTraining.deleteMany({ $or: [{ collegeId: id }, { batchId: { $in: batchIds } }] }),
+      Department.deleteMany({ collegeId: id }),
+      TrainerProfile.updateMany({ assignedColleges: id }, { $pull: { assignedColleges: id, assignedBatches: { $in: batchIds } } }),
+      StudentProfile.deleteMany({ userId: { $in: exclusiveStudentIds } }),
+      User.deleteMany({ _id: { $in: exclusiveStudentIds }, role: 'student' }),
+      Batch.deleteMany({ _id: { $in: batchIds } })
+    ]);
 
     await College.findByIdAndDelete(id);
 
     return res.json({
       success: true,
-      message: 'Partner college deleted successfully.'
+      deleted: {
+        batches: batchCount,
+        students: studentCount,
+        enrollments: enrollmentCount,
+        departments: departmentCount
+      },
+      message: `Partner college '${college.name}' and ${batchCount} batch(es), ${studentCount} student(s), and ${departmentCount} department(s) deleted successfully.`
     });
   } catch (error) {
     console.error('deleteCollege error:', error);

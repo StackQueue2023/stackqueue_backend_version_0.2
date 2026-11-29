@@ -480,8 +480,37 @@ exports.createInternship = async (req, res) => {
       techArray = techStack.split(',').map(s => s.trim()).filter(Boolean);
     }
 
-    const finalDurationText = durationText || (Number(durationWeeks) === 2 ? '15 Days' : `${Number(durationWeeks) || 4} Weeks`);
-    const finalDurationWeeks = Number(durationWeeks) || (durationText === '15 Days' ? 2 : durationText === '1 Month' ? 4 : 8);
+    const ALLOWED_INTERNSHIP_DURATIONS = {
+      '15 Days': 2,
+      '1 Month': 4
+    };
+    let finalDurationText = '1 Month';
+    let finalDurationWeeks = 4;
+    if (durationText !== undefined && durationText !== '') {
+      const trimmedDur = String(durationText).trim();
+      if (!Object.prototype.hasOwnProperty.call(ALLOWED_INTERNSHIP_DURATIONS, trimmedDur)) {
+        return res.status(400).json({
+          success: false,
+          message: "Internship duration must be either '15 Days' or '1 Month'."
+        });
+      }
+      finalDurationText = trimmedDur;
+      finalDurationWeeks = ALLOWED_INTERNSHIP_DURATIONS[trimmedDur];
+    } else if (durationWeeks !== undefined && durationWeeks !== '') {
+      const numWeeks = Number(durationWeeks);
+      if (numWeeks === 2) {
+        finalDurationText = '15 Days';
+        finalDurationWeeks = 2;
+      } else if (numWeeks === 4) {
+        finalDurationText = '1 Month';
+        finalDurationWeeks = 4;
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: "Internship duration must be either '15 Days' (2 weeks) or '1 Month' (4 weeks)."
+        });
+      }
+    }
 
     let targetDomainName = domain || req.body?.category || 'Full Stack Development';
     let targetDomainId = req.body?.domainId || null;
@@ -706,6 +735,24 @@ exports.getCourseDetail = async (req, res) => {
 exports.deleteCourse = async (req, res) => {
   try {
     const { courseId } = req.params;
+    const { preview } = req.query;
+    const AdaptiveQuestionSubmission = require('../models/AdaptiveQuestionSubmission');
+    const ConceptTaskSubmission = require('../models/ConceptTaskSubmission');
+    const InterviewSubmission = require('../models/InterviewSubmission');
+    const InterviewFailureAnalysis = require('../models/InterviewFailureAnalysis');
+    const InterviewCorrectiveAction = require('../models/InterviewCorrectiveAction');
+    const QuestionRegistry = require('../models/QuestionRegistry');
+    const QuestionBackup = require('../models/QuestionBackup');
+    const FeePlan = require('../models/FeePlan');
+    const MonthlyInstallment = require('../models/MonthlyInstallment');
+    const PaymentTransaction = require('../models/PaymentTransaction');
+    const PaymentReminderLog = require('../models/PaymentReminderLog');
+    const Session = require('../models/Session');
+    const Attendance = require('../models/Attendance');
+    const InternshipStudent = require('../models/InternshipStudent');
+    const CollegeTrainingEnrollment = require('../models/CollegeTrainingEnrollment');
+    const User = require('../models/User');
+
     const course = await Course.findById(courseId).populate('domainId', 'name slug');
     if (!course) {
       return res.status(404).json({ success: false, message: 'Course not found.' });
@@ -714,34 +761,97 @@ exports.deleteCourse = async (req, res) => {
       course.domain = course.domainId.name;
     }
 
-    // Protect existing student records: Prevent deleting course if students are currently enrolled
-    const enrolledStudentsCount = await StudentProfile.countDocuments({ enrolledCourseId: courseId });
-    if (enrolledStudentsCount > 0) {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot delete course "${course.title}" because ${enrolledStudentsCount} student(s) are currently enrolled in it. Please reassign the students before deleting.`
+    const domainSlug = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const enrolledProfiles = await StudentProfile.find({
+      $or: [{ enrolledCourseId: courseId }, { 'enrolledCourses.courseId': courseId }]
+    }).select('userId enrolledCourseId enrolledCourses').lean();
+
+    const candidateUserIds = enrolledProfiles.map(p => String(p.userId));
+    const [internUsers, batchEnrollUsers] = await Promise.all([
+      InternshipStudent.find({ userId: { $in: candidateUserIds } }).select('userId').lean(),
+      CollegeTrainingEnrollment.find({ studentId: { $in: candidateUserIds } }).select('studentId').lean()
+    ]);
+    const protectedSet = new Set([
+      ...internUsers.map(i => String(i.userId)),
+      ...batchEnrollUsers.map(b => String(b.studentId))
+    ]);
+
+    const exclusiveStudentUserIds = enrolledProfiles
+      .filter(p => {
+        const otherCourses = (p.enrolledCourses || []).filter(ec => String(ec.courseId) !== String(courseId));
+        return otherCourses.length === 0 && !protectedSet.has(String(p.userId));
+      })
+      .map(p => String(p.userId));
+
+    if (preview === 'true') {
+      const [modulesCount, tasksCount, questionsCount, feePlansCount, txCount] = await Promise.all([
+        Module.countDocuments({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+        DomainTask.countDocuments({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+        InterviewQuestion.countDocuments({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+        FeePlan.countDocuments({ courseId: course._id }),
+        PaymentTransaction.countDocuments({ courseId: course._id })
+      ]);
+      return res.json({
+        success: true,
+        preview: true,
+        impact: {
+          courseTitle: course.title,
+          enrolledStudents: enrolledProfiles.length,
+          exclusiveStudentsToDelete: exclusiveStudentUserIds.length,
+          modules: modulesCount,
+          tasks: tasksCount,
+          questions: questionsCount,
+          feePlans: feePlansCount,
+          paymentTransactions: txCount
+        }
       });
     }
 
-    const domainSlug = (course.slug || course.title).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const courseSessions = await Session.find({ courseId: course._id }).select('_id').lean();
+    const courseSessionIds = courseSessions.map(s => s._id);
+    const courseFeePlans = await FeePlan.find({ courseId: course._id }).select('_id').lean();
+    const courseFeePlanIds = courseFeePlans.map(fp => fp._id);
 
-    await Module.deleteMany({
-      $or: [{ courseId: course._id }, { domain: domainSlug }]
-    });
-    await DomainTask.deleteMany({
-      $or: [{ courseId: course._id }, { domain: domainSlug }]
-    });
-    await InterviewQuestion.deleteMany({
-      $or: [{ courseId: course._id }, { domain: domainSlug }]
-    });
-    await SyllabusGenerationJob.deleteMany({
-      $or: [{ courseId: course._id }, { domain: domainSlug }]
-    });
+    await Promise.all([
+      Module.deleteMany({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+      DomainTask.deleteMany({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+      InterviewQuestion.deleteMany({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+      SyllabusGenerationJob.deleteMany({ $or: [{ courseId: course._id }, { domain: domainSlug }] }),
+      AdaptiveQuestionSubmission.deleteMany({ courseId: course._id }),
+      ConceptTaskSubmission.deleteMany({ courseId: course._id }),
+      InterviewSubmission.deleteMany({ courseId: course._id }),
+      InterviewFailureAnalysis.deleteMany({ courseId: course._id }),
+      InterviewCorrectiveAction.deleteMany({ courseId: course._id }),
+      QuestionRegistry.deleteMany({ courseId: course._id }),
+      QuestionBackup.deleteMany({ courseId: course._id }),
+      Attendance.deleteMany({ sessionId: { $in: courseSessionIds } }),
+      Session.deleteMany({ courseId: course._id }),
+      MonthlyInstallment.deleteMany({ feePlanId: { $in: courseFeePlanIds } }),
+      PaymentReminderLog.deleteMany({ feePlanId: { $in: courseFeePlanIds } }),
+      PaymentTransaction.deleteMany({ $or: [{ courseId: course._id }, { feePlanId: { $in: courseFeePlanIds } }] }),
+      FeePlan.deleteMany({ courseId: course._id }),
+      StudentProfile.deleteMany({ userId: { $in: exclusiveStudentUserIds } }),
+      User.deleteMany({ _id: { $in: exclusiveStudentUserIds }, role: 'student' }),
+      StudentProfile.updateMany(
+        { 'enrolledCourses.courseId': course._id },
+        { $pull: { enrolledCourses: { courseId: course._id } } }
+      ),
+      StudentProfile.updateMany(
+        { enrolledCourseId: course._id },
+        { $unset: { enrolledCourseId: '' } }
+      )
+    ]);
+
     await Course.findByIdAndDelete(courseId);
 
     return res.json({
       success: true,
-      message: `Course "${course.title}" and its associated syllabus modules and tasks were deleted successfully.`
+      deleted: {
+        exclusiveStudents: exclusiveStudentUserIds.length,
+        feePlans: courseFeePlanIds.length
+      },
+      message: `Course "${course.title}" and its associated students, questions, submissions, and operational records were deleted successfully.`
     });
   } catch (err) {
     console.error('deleteCourse error:', err);
@@ -995,8 +1105,35 @@ exports.updateInternship = async (req, res) => {
         internship.category = domObj.name;
       }
     }
-    if (durationText !== undefined) internship.durationText = durationText;
-    if (durationWeeks !== undefined) internship.durationWeeks = Number(durationWeeks);
+    const ALLOWED_INTERNSHIP_DURATIONS = {
+      '15 Days': 2,
+      '1 Month': 4
+    };
+    if (durationText !== undefined && durationText !== '') {
+      const trimmedDur = String(durationText).trim();
+      if (!Object.prototype.hasOwnProperty.call(ALLOWED_INTERNSHIP_DURATIONS, trimmedDur)) {
+        return res.status(400).json({
+          success: false,
+          message: "Internship duration must be either '15 Days' or '1 Month'."
+        });
+      }
+      internship.durationText = trimmedDur;
+      internship.durationWeeks = ALLOWED_INTERNSHIP_DURATIONS[trimmedDur];
+    } else if (durationWeeks !== undefined && durationWeeks !== '') {
+      const numWeeks = Number(durationWeeks);
+      if (numWeeks === 2) {
+        internship.durationText = '15 Days';
+        internship.durationWeeks = 2;
+      } else if (numWeeks === 4) {
+        internship.durationText = '1 Month';
+        internship.durationWeeks = 4;
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: "Internship duration must be either '15 Days' (2 weeks) or '1 Month' (4 weeks)."
+        });
+      }
+    }
     if (stipend !== undefined) internship.stipend = Number(stipend);
     if (isPaid !== undefined) internship.isPaid = Boolean(isPaid);
     if (level !== undefined) internship.level = level;
@@ -1026,24 +1163,86 @@ exports.updateInternship = async (req, res) => {
 exports.deleteInternship = async (req, res) => {
   try {
     const { internshipId } = req.params;
+    const { preview } = req.query;
+    const InternshipBatch = require('../models/InternshipBatch');
+    const InternshipStudent = require('../models/InternshipStudent');
+    const StudentInternship = require('../models/StudentInternship');
+    const InternshipModule = require('../models/InternshipModule');
+    const InternshipQuestion = require('../models/InternshipQuestion');
+    const InternshipProgress = require('../models/InternshipProgress');
+    const User = require('../models/User');
+
     const internship = await Internship.findById(internshipId);
     if (!internship) {
       return res.status(404).json({ success: false, message: 'Internship not found.' });
     }
 
     const domainSlug = (internship.slug || internship.domain || internship.title).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const titleRegex = new RegExp(`^${escapeRegex(internship.title)}$`, 'i');
 
-    await Module.deleteMany({
-      $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }]
-    });
-    await DomainTask.deleteMany({
-      $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }]
-    });
+    const matchingBatches = await InternshipBatch.find({
+      $or: [{ courseName: titleRegex }, { internshipDomain: titleRegex }]
+    }).select('_id').lean();
+    const matchingBatchIds = matchingBatches.map(b => b._id);
+
+    const matchingInternStudents = await InternshipStudent.find({
+      $or: [{ batchId: { $in: matchingBatchIds } }, { courseName: titleRegex }]
+    }).select('userId').lean();
+    const internUserIds = Array.from(new Set(matchingInternStudents.map(s => String(s.userId))));
+
+    const exclusiveInternUserIds = [];
+    if (internUserIds.length > 0) {
+      const users = await User.find({
+        _id: { $in: internUserIds },
+        role: 'student',
+        studentType: 'INTERNSHIP'
+      }).select('_id').lean();
+      exclusiveInternUserIds.push(...users.map(u => u._id));
+    }
+
+    if (preview === 'true') {
+      const [modulesCount, tasksCount, enrollmentsCount] = await Promise.all([
+        Module.countDocuments({ $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }] }),
+        DomainTask.countDocuments({ $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }] }),
+        StudentInternship.countDocuments({ internshipId })
+      ]);
+      return res.json({
+        success: true,
+        preview: true,
+        impact: {
+          internshipTitle: internship.title,
+          batches: matchingBatchIds.length,
+          students: matchingInternStudents.length,
+          enrollments: enrollmentsCount,
+          modules: modulesCount,
+          tasks: tasksCount
+        }
+      });
+    }
+
+    await Promise.all([
+      Module.deleteMany({ $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }] }),
+      DomainTask.deleteMany({ $or: [{ domain: domainSlug }, { domain: (internship.domain || '').toLowerCase() }] }),
+      InternshipModule.deleteMany({ batchId: { $in: matchingBatchIds } }),
+      InternshipQuestion.deleteMany({ batchId: { $in: matchingBatchIds } }),
+      InternshipProgress.deleteMany({ batchId: { $in: matchingBatchIds } }),
+      InternshipStudent.deleteMany({ $or: [{ batchId: { $in: matchingBatchIds } }, { courseName: titleRegex }] }),
+      StudentInternship.deleteMany({ internshipId }),
+      InternshipBatch.deleteMany({ _id: { $in: matchingBatchIds } }),
+      StudentProfile.deleteMany({ userId: { $in: exclusiveInternUserIds } }),
+      User.deleteMany({ _id: { $in: exclusiveInternUserIds }, role: 'student', studentType: 'INTERNSHIP' })
+    ]);
+
     await Internship.findByIdAndDelete(internshipId);
 
     return res.json({
       success: true,
-      message: `Internship "${internship.title}" and its associated modules were deleted successfully.`
+      deleted: {
+        batches: matchingBatchIds.length,
+        students: matchingInternStudents.length
+      },
+      message: `Internship "${internship.title}" and ${matchingBatchIds.length} batch(es), ${matchingInternStudents.length} student record(s), and associated modules were deleted successfully.`
     });
   } catch (err) {
     console.error('deleteInternship error:', err);

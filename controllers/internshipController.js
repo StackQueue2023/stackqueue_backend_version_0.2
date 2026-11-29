@@ -190,7 +190,14 @@ exports.confirmAndImportBatch = async (req, res) => {
         const primaryCollege = sheetData.detectedCollegeName || uniqueColleges[0] || 'Not Available';
         const sampleFee = validStudents.find((s) => s.fee !== undefined && s.fee !== null && !Number.isNaN(Number(s.fee)))?.fee;
         const feePerStudent = sampleFee !== undefined ? Number(sampleFee) : 1200;
-        const durationVal = customDuration || sheetData.detectedDuration || '';
+        const ALLOWED_BATCH_DURATIONS = ['15 Days', '1 Month'];
+        const trimmedCustomDur = customDuration ? String(customDuration).trim() : '';
+        if (trimmedCustomDur && !ALLOWED_BATCH_DURATIONS.includes(trimmedCustomDur)) {
+          throw new Error("Internship duration must be either '15 Days' or '1 Month'.");
+        }
+        const detectedDur = sheetData.detectedDuration ? String(sheetData.detectedDuration).trim() : '';
+        const durationVal = trimmedCustomDur || (ALLOWED_BATCH_DURATIONS.includes(detectedDur) ? detectedDur : '15 Days');
+        const resolvedTotalDays = durationVal === '1 Month' ? 30 : 15;
 
         if (!batch) {
           const { batchSequence, batchName: generatedBatchName } = await getNextBatchSequenceForCourse(courseName);
@@ -211,7 +218,7 @@ exports.confirmAndImportBatch = async (req, res) => {
             feePerStudent,
             googleSheetUrl: googleSheetUrl.trim(),
             googleSheetId: sheetId,
-            totalDays: 15,
+            totalDays: resolvedTotalDays,
             status: 'active',
             importHistory: []
           });
@@ -254,19 +261,9 @@ exports.confirmAndImportBatch = async (req, res) => {
 
           let user = await User.findOne({ email: emailLower });
           let temporaryPasswordPlain = null;
-          let generatedUsername = student.proposedUsername;
+          let existingUsername = undefined;
 
           if (!user) {
-            generatedUsername = formatUsername(effectiveName, effectiveCourse, sequentialCounter);
-            sequentialCounter++;
-            let suffix = 0;
-            let finalUsername = generatedUsername;
-            while (await User.exists({ username: finalUsername.toLowerCase() })) {
-              suffix++;
-              finalUsername = `${generatedUsername}${suffix}`;
-            }
-            generatedUsername = finalUsername;
-
             temporaryPasswordPlain = generateSecureTemporaryPassword(12);
             const salt = await bcrypt.genSalt(10);
             const hashedPassword = await bcrypt.hash(temporaryPasswordPlain, salt);
@@ -274,7 +271,6 @@ exports.confirmAndImportBatch = async (req, res) => {
             user = await User.create({
               name: effectiveName,
               email: emailLower,
-              username: generatedUsername.toLowerCase(),
               password: hashedPassword,
               role: 'student',
               studentType: 'INTERNSHIP',
@@ -294,7 +290,7 @@ exports.confirmAndImportBatch = async (req, res) => {
 
             totalNewCount++;
           } else {
-            generatedUsername = user.username || generatedUsername;
+            existingUsername = user.username || undefined;
             if (user.studentType !== 'BOTH' && user.studentType !== 'INTERNSHIP') {
               user.studentType = user.studentType === 'LMS' ? 'BOTH' : 'INTERNSHIP';
               await user.save();
@@ -348,7 +344,7 @@ exports.confirmAndImportBatch = async (req, res) => {
               courseId: matchedCourse?._id || null,
               internshipDomain: student.internshipDomain || '',
               studentName: effectiveName,
-              username: generatedUsername,
+              ...(existingUsername ? { username: existingUsername } : {}),
               email: emailLower,
               phone: student.phone || '',
               college: effectiveCollege === 'Not Available' ? '' : effectiveCollege,
@@ -625,7 +621,22 @@ exports.updateBatch = async (req, res) => {
     if (batchName) batch.batchName = batchName.trim();
     if (courseName) batch.courseName = courseName.trim();
     if (collegeName !== undefined) batch.collegeName = String(collegeName).trim();
-    if (duration !== undefined) batch.duration = String(duration).trim();
+    if (duration !== undefined) {
+      const nextDuration = String(duration).trim();
+      const currentDuration = String(batch.duration || '').trim();
+      if (nextDuration !== currentDuration) {
+        if (!['15 Days', '1 Month'].includes(nextDuration)) {
+          return res.status(400).json({
+            success: false,
+            message: "Internship duration must be either '15 Days' or '1 Month'."
+          });
+        }
+        batch.duration = nextDuration;
+        if (!totalDays) {
+          batch.totalDays = nextDuration === '1 Month' ? 30 : 15;
+        }
+      }
+    }
     if (feePerStudent !== undefined) {
       batch.feePerStudent = feePerStudent === '' || feePerStudent === null ? null : Number(feePerStudent);
     }
@@ -868,10 +879,8 @@ exports.syncGoogleSheet = async (req, res) => {
         // Register new student who was added to sheet after initial import
         let user = await User.findOne({ email: emailLower });
         let tempPassword = null;
-        let username = s.proposedUsername;
 
         if (!user) {
-          username = formatUsername(s.studentName, batch.courseName, sequentialCounter++);
           tempPassword = generateSecureTemporaryPassword(12);
           const salt = await bcrypt.genSalt(10);
           const hashedPassword = await bcrypt.hash(tempPassword, salt);
@@ -879,7 +888,6 @@ exports.syncGoogleSheet = async (req, res) => {
           user = await User.create({
             name: s.studentName,
             email: emailLower,
-            username: username.toLowerCase(),
             password: hashedPassword,
             role: 'student',
             studentType: 'INTERNSHIP'
@@ -899,7 +907,7 @@ exports.syncGoogleSheet = async (req, res) => {
           batchCode: batch.batchCode,
           courseName: batch.courseName,
           studentName: s.studentName,
-          username,
+          ...(user.username ? { username: user.username } : {}),
           email: emailLower,
           phone: s.phone || '',
           college: s.college || '',

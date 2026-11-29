@@ -41,6 +41,7 @@ const internshipSchema = new mongoose.Schema({
   },
   durationText: {
     type: String,
+    enum: ['15 Days', '1 Month'],
     default: '1 Month'
   },
   stipend: {

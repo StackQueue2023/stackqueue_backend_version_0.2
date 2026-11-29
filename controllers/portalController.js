@@ -287,16 +287,46 @@ exports.getHomepageData = async (req, res) => {
   }
 };
 
+let portalCoursesCache = { expiresAt: 0, courses: null, domains: null };
+let portalCoursesInFlight = null;
+exports.invalidatePortalCache = () => {
+  portalCoursesCache = { expiresAt: 0, courses: null, domains: null };
+};
+
 // GET /api/portal/courses
 exports.getCourses = async (req, res) => {
   try {
     const { search, domain, level, duration } = req.query;
-    const [dbCourses, dbDomains] = await Promise.all([
-      Course.find({ isActive: true }).populate('domainId', 'name slug').sort({ createdAt: -1 }),
-      Domain.find({ isActive: true }).sort({ displayOrder: 1, name: 1 }).lean()
-    ]);
+    const now = Date.now();
+    let baseCourses = portalCoursesCache.courses;
+    let baseDomains = portalCoursesCache.domains;
 
-    let courses = dbCourses.map(formatCourse);
+    if (!baseCourses || now >= portalCoursesCache.expiresAt) {
+      if (!portalCoursesInFlight) {
+        portalCoursesInFlight = Promise.all([
+          Course.find({ isActive: true }).populate('domainId', 'name slug').sort({ createdAt: -1 }).lean(),
+          Domain.find({ isActive: true }).sort({ displayOrder: 1, name: 1 }).lean()
+        ]).then(([dbCourses, dbDomains]) => {
+          const formattedCourses = dbCourses.map(formatCourse);
+          const formattedDomains = dbDomains.map(d => ({ id: d._id, name: d.name, slug: d.slug }));
+          portalCoursesCache = {
+            expiresAt: Date.now() + 15000,
+            courses: formattedCourses,
+            domains: formattedDomains
+          };
+          portalCoursesInFlight = null;
+          return portalCoursesCache;
+        }).catch((err) => {
+          portalCoursesInFlight = null;
+          throw err;
+        });
+      }
+      const loaded = await portalCoursesInFlight;
+      baseCourses = loaded.courses;
+      baseDomains = loaded.domains;
+    }
+
+    let courses = baseCourses;
 
     if (search && search.trim()) {
       const q = search.trim().toLowerCase();
@@ -330,7 +360,7 @@ exports.getCourses = async (req, res) => {
       data: {
         total: courses.length,
         courses,
-        domains: dbDomains.map(d => ({ id: d._id, name: d.name, slug: d.slug }))
+        domains: baseDomains
       }
     });
   } catch (error) {

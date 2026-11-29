@@ -2018,42 +2018,101 @@ exports.appendStudentsToBatch = async (req, res) => {
 
 /**
  * DELETE /api/admin/batches/:id
- * Safe delete of a College Training / LMS Batch without deleting student user accounts
+ * Cascade delete of a College Training / LMS Batch and its exclusive batch students & records
  */
 exports.deleteBatch = async (req, res) => {
   try {
     const { id } = req.params;
+    const { preview } = req.query;
 
     if (!id || !mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ success: false, message: 'Invalid Batch ID provided.' });
     }
 
-    const batch = await Batch.findById(id);
+    const batch = await Batch.findById(id).lean();
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Batch not found or already deleted.' });
     }
 
+    const InternshipStudent = require('../models/InternshipStudent');
+    const StudentAttendance = require('../models/StudentAttendance');
+    const DailyTrainingReport = require('../models/DailyTrainingReport');
+    const TrainingTaskAssignment = require('../models/TrainingTaskAssignment');
+    const TrainingDailyPerformance = require('../models/TrainingDailyPerformance');
+    const TrainingWeeklySummary = require('../models/TrainingWeeklySummary');
+    const TrainingInterview = require('../models/TrainingInterview');
+    const CollegeTrainingStudentProgress = require('../models/CollegeTrainingStudentProgress');
+
     const batchName = batch.name;
     const batchCode = batch.code;
 
-    // Remove batch-specific enrollments, daily updates, daily reports, attendance, sessions
-    await Promise.allSettled([
+    const enrollments = await CollegeTrainingEnrollment.find({ collegeTrainingBatchId: id }).select('studentId').lean();
+    const candidateIds = Array.from(new Set([
+      ...(batch.studentIds || []).map(s => String(s)),
+      ...enrollments.map(e => String(e.studentId))
+    ]));
+
+    // Only delete students exclusive to this batch (protect students in other batches, LMS courses, or internships)
+    const [otherBatches, internMatches, lmsProfiles] = await Promise.all([
+      Batch.find({ _id: { $ne: id }, studentIds: { $in: candidateIds } }).select('studentIds').lean(),
+      InternshipStudent.find({ userId: { $in: candidateIds } }).select('userId').lean(),
+      StudentProfile.find({ userId: { $in: candidateIds }, enrolledCourseId: { $ne: null } }).select('userId').lean()
+    ]);
+
+    const protectedSet = new Set([
+      ...otherBatches.flatMap(b => (b.studentIds || []).map(s => String(s))),
+      ...internMatches.map(i => String(i.userId)),
+      ...(batch.batchType === 'COLLEGE_TRAINING' ? lmsProfiles.map(p => String(p.userId)) : [])
+    ]);
+
+    const exclusiveStudentIds = candidateIds.filter(sid => !protectedSet.has(sid));
+
+    if (preview === 'true') {
+      const attendanceCount = await StudentAttendance.countDocuments({ batchId: id });
+      const reportCount = await BatchDailyReport.countDocuments({ batchId: id });
+      return res.json({
+        success: true,
+        preview: true,
+        impact: {
+          batchName,
+          batchCode,
+          students: exclusiveStudentIds.length,
+          enrollments: enrollments.length,
+          attendance: attendanceCount,
+          reports: reportCount
+        }
+      });
+    }
+
+    await Promise.all([
       CollegeTrainingEnrollment.deleteMany({ collegeTrainingBatchId: id }),
       BatchDailyReport.deleteMany({ batchId: id }),
+      DailyTrainingReport.deleteMany({ batchId: id }),
       DailyTeachingUpdate.deleteMany({ batchId: id }),
       Attendance.deleteMany({ batchId: id }),
+      StudentAttendance.deleteMany({ batchId: id }),
+      TrainingTaskAssignment.deleteMany({ batchId: id }),
+      TrainingDailyPerformance.deleteMany({ batchId: id }),
+      TrainingWeeklySummary.deleteMany({ batchId: id }),
+      TrainingInterview.deleteMany({ batchId: id }),
+      CollegeTrainingStudentProgress.deleteMany({ batchId: id }),
       Session.deleteMany({ batchId: id }),
       TrainerProfile.updateMany({ assignedBatches: id }, { $pull: { assignedBatches: id } }),
-      // Unset batchId on StudentProfile (without deleting StudentProfile or User account!)
+      StudentProfile.deleteMany({ userId: { $in: exclusiveStudentIds } }),
+      User.deleteMany({ _id: { $in: exclusiveStudentIds }, role: 'student' }),
+      // Unset batchId on any shared StudentProfile that was preserved
       StudentProfile.updateMany({ batchId: id }, { $unset: { batchId: 1 } })
     ]);
 
-    // Delete batch document
     await Batch.findByIdAndDelete(id);
 
     return res.json({
       success: true,
-      message: `Batch '${batchName}' (${batchCode}) deleted successfully. All student accounts have been preserved.`
+      deleted: {
+        students: exclusiveStudentIds.length,
+        enrollments: enrollments.length
+      },
+      message: `Batch '${batchName}' (${batchCode}) and ${exclusiveStudentIds.length} associated student(s) deleted successfully.`
     });
   } catch (error) {
     console.error('deleteBatch error:', error);
