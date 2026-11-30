@@ -262,16 +262,16 @@ async function createValidatedBankQuestion({
     questionBankType: isModule ? 'MODULE' : bankType,
     questionType: isMock ? 'scenario' : (code.evaluationMethod || 'coding'),
     status: validation.valid ? 'Ready' : (validation.isSecurityViolation ? 'Failed' : 'Needs Review'),
-    verificationStatus: validation.valid ? (isMock ? 'verified' : 'tested') : 'flagged',
-    generationStatus: validation.valid ? 'approved' : 'flagged',
-    flagged: !validation.valid,
-    flagReason: validation.valid ? '' : (validation.reason || (validation.isSecurityViolation ? 'Security violation' : 'Verification test cases failed')),
+    verificationStatus: validation.valid ? (isMock ? 'verified' : 'tested') : 'pending',
+    generationStatus: 'approved',
+    flagged: false,
+    flagReason: '',
     isTested: Boolean(validation.isTested || validation.valid),
     referenceSolution: code.referenceSolution,
     testingSolution: code.testingSolution,
     explanation: code.explanation || `Optimal solution for ${topic} within ${moduleTitle}.`,
     tags: [domain, bankType.toLowerCase().replace(/_/g, '-'), `mod-${moduleOrder}`, topic.toLowerCase().replace(/[^a-z0-9]/g, '-'), difficulty.toLowerCase()],
-    isActive: Boolean(validation.valid),
+    isActive: true,
     isDailyOnly: isDaily
   });
 

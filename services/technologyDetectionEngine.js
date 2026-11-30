@@ -59,7 +59,7 @@ const TECHNOLOGY_DEFINITIONS = [
   },
   {
     name: 'JavaScript',
-    match: /\b(javascript|es6|ecmascript|dom|queryselector|event\s+listener|arrow\s+functions?|destructuring|spread\s+operator|promises?|async\s*\/\s*await|closures?|prototypes?|prompt)\b/i,
+    match: /\b(javascript|es6|ecmascript|dom|queryselector|event\s+listener|arrow\s+functions?|destructuring|spread\s+operator|promises?|async\s*\/\s*await|closures?|prototypes?)\b/i,
     language: 'javascript',
     compiler: 'JavaScript (Node.js)',
     compilerId: 'javascript',
@@ -162,6 +162,14 @@ const TECHNOLOGY_DEFINITIONS = [
   {
     name: 'NumPy',
     match: /\b(numpy|ndarray|broadcasting|matrix|vectorization|linspace|arange|dot\s+product)\b/i,
+    language: 'python',
+    compiler: 'Python (3.11)',
+    compilerId: 'python',
+    evaluationMethod: 'coding'
+  },
+  {
+    name: 'Generative AI',
+    match: /\b(generative\s+ai|gen\s*ai|agentic\s+ai|large\s+language\s+models?|llm|rag|retrieval\s+augmented\s+generation|chromadb|langchain|langgraph|vector\s+database|embeddings?|prompt\s+engineering|fine[- ]tuning|transformers?)\b/i,
     language: 'python',
     compiler: 'Python (3.11)',
     compilerId: 'python',

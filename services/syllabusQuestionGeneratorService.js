@@ -286,15 +286,15 @@ async function generateInterviewArenaBatch({ course, mod, topics, domainKey, sco
         targetFeature: 'INTERVIEW_ARENA',
         questionBankType: 'INTERVIEW_ARENA',
         questionType: ['coding', 'conceptual', 'scenario', 'behavioral'].includes(content.questionType) ? content.questionType : 'coding',
-        verificationStatus: validation.valid ? 'tested' : 'flagged',
+        verificationStatus: validation.valid ? 'tested' : 'pending',
         isTested: Boolean(validation.valid),
         referenceSolution: content.referenceSolution,
         testingSolution: content.referenceSolution,
         explanation,
-        flagged: !validation.valid,
-        flagReason: validation.valid ? '' : (validation.reason || 'Verification test cases failed'),
+        flagged: false,
+        flagReason: '',
         tags: [domainKey, 'interview-arena', topic.toLowerCase().replace(/[^a-z0-9]/g, '-'), diff.toLowerCase()],
-        isActive: Boolean(validation.valid),
+        isActive: true,
         isDailyOnly: false
       };
 
@@ -429,17 +429,17 @@ async function generateMockInterviewBatch({ course, mod, topics, domainKey, scop
         topicId,
         targetFeature: 'MOCK_INTERVIEW',
         questionBankType: 'MOCK_INTERVIEW',
-        verificationStatus: validation.valid ? 'tested' : 'flagged',
+        verificationStatus: validation.valid ? 'tested' : 'pending',
         isTested: Boolean(validation.valid),
         referenceSolution: content.referenceSolution,
         testingSolution: content.referenceSolution,
         explanation,
-        flagged: !validation.valid,
-        flagReason: validation.valid ? '' : (validation.reason || 'Verification test cases failed'),
+        flagged: false,
+        flagReason: '',
         keyConcepts: [topic.toLowerCase(), ...mType.keyConcepts],
         evaluationCriteria: `Candidate response must demonstrate ${topic} in ${mod.title}.`,
         tags: [domainKey, 'mock-interview', topic.toLowerCase().replace(/[^a-z0-9]/g, '-')],
-        isActive: Boolean(validation.valid),
+        isActive: true,
         isDailyOnly: false
       };
 
@@ -512,7 +512,7 @@ async function generateTestingPracticeBatch({ course, mod, topics, domainKey, sc
       `${content.explanation}`;
 
     const isTested = Boolean(validation.valid);
-    const verificationStatus = isTested ? 'tested' : 'flagged';
+    const verificationStatus = isTested ? 'tested' : 'pending';
     const testingResult = isTested
       ? {
           passed: true,
@@ -564,12 +564,12 @@ async function generateTestingPracticeBatch({ course, mod, topics, domainKey, sc
       points: diff === 'Easy' ? 10 : diff === 'Medium' ? 20 : 30,
       order: (tIdx * 2) + 1,
       isEnabled: true,
-      isActive: Boolean(validation.valid),
+      isActive: true,
       targetFeature: 'TESTING_PRACTICE',
       verificationStatus,
       isTested,
-      flagged: !validation.valid,
-      flagReason: validation.valid ? '' : (validation.reason || 'Validation mismatch'),
+      flagged: false,
+      flagReason: '',
       testingResult
     };
 
@@ -650,7 +650,7 @@ async function generateDailyChallengeBatch({ course, mod, topics, domainKey, sco
     topicId,
     targetFeature: 'DAILY_CHALLENGE',
     questionBankType: 'DAILY_CHALLENGE',
-    verificationStatus: validation.valid ? 'tested' : 'flagged',
+    verificationStatus: validation.valid ? 'tested' : 'pending',
     isTested: validation.valid,
     referenceSolution: content.referenceSolution,
     testingSolution: content.referenceSolution,

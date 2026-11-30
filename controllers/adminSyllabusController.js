@@ -1182,6 +1182,16 @@ exports.getGenerationStatus = async (req, res) => {
       course = { _id: latestJob.courseId, title: latestJob.courseTitle, slug: latestJob.domain, domain: latestJob.domain };
     }
 
+    // Auto-expire stale generating jobs (> 3 minutes without progress) so UI buttons never remain permanently locked
+    if (latestJob && latestJob.status === 'generating' && latestJob.updatedAt) {
+      const ageMs = Date.now() - new Date(latestJob.updatedAt).getTime();
+      if (ageMs > 3 * 60 * 1000) {
+        latestJob.status = 'failed';
+        latestJob.errorMessage = 'Previous generation timed out. You can re-upload or retry.';
+        await latestJob.save().catch(() => {});
+      }
+    }
+
     const domainKey = normalizeDomainKey(course.slug || course.domain || course.title);
 
     // Auto-heal stale jobs (> 3 minutes without update)
@@ -1458,11 +1468,15 @@ exports.retryGeneration = async (req, res) => {
       job.currentStep = 'Resuming question generation in background...';
       await job.save();
 
-      setImmediate(() => {
-        generateSyllabusQuestions(job.courseId, { jobId: job._id, forceRegenerate: false }).catch(err => {
-          console.error('[Retry Background Generation Error]:', err);
+      if (process.env.VERCEL) {
+        await generateSyllabusQuestions(job.courseId, { jobId: job._id, forceRegenerate: false });
+      } else {
+        setImmediate(() => {
+          generateSyllabusQuestions(job.courseId, { jobId: job._id, forceRegenerate: false }).catch(err => {
+            console.error('[Retry Background Generation Error]:', err);
+          });
         });
-      });
+      }
     }
 
     return res.json({

@@ -135,6 +135,18 @@ async function createAndStartSyllabusJob({
     startedAt: new Date()
   });
 
+  if (process.env.VERCEL) {
+    await runSyllabusJob(job._id);
+    const updatedJob = await SyllabusGenerationJob.findById(job._id).lean();
+    return updatedJob || job;
+  }
+
+  setImmediate(() => {
+    runSyllabusJob(job._id).catch(err => {
+      systemLogger.error(`[CreateAndStartSyllabusJob Error]: ${err.message}`, { stack: err.stack, jobId: job._id });
+    });
+  });
+
   return job;
 }
 
@@ -583,6 +595,12 @@ async function resumeSyllabusJob(jobId) {
   job.retryCount = (job.retryCount || 0) + 1;
   job.currentStep = `Resuming generation (Attempt #${job.retryCount}). Checking completed modules...`;
   await job.save();
+
+  if (process.env.VERCEL) {
+    await runSyllabusJob(job._id);
+    const updatedJob = await SyllabusGenerationJob.findById(job._id).lean();
+    return updatedJob || job;
+  }
 
   setImmediate(() => {
     runSyllabusJob(job._id).catch(err => {
