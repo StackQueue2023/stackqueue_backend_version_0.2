@@ -525,16 +525,25 @@ function normalizeTableLines(rawText) {
   if (!rawText || !rawText.trim()) return [];
   const rawLines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   const lines = [];
+  const durOnlyRe = /^(?:\d+(?:\.\d+)?\s*(?:hrs?|hours?|h|mins?|minutes?)|Until\s+completed|-)$/i;
 
   for (let i = 0; i < rawLines.length; i++) {
     const l1 = rawLines[i];
     const l2 = rawLines[i + 1];
     const l3 = rawLines[i + 2];
 
-    // Check if pdf-parse split 3 columns into 3 separate consecutive lines: "1", "Introduction to Python", "3 hrs"
-    if (/^\d+$/.test(l1) && l2 && !/^\d+$/.test(l2) && l3 && /^\d+\s*(?:hrs?|hours?|h|mins?)/i.test(l3)) {
-      lines.push(`${l1} ${l2} ${l3}`);
+    // Case 1: pdf-parse split 3 columns into 3 lines: "1", "Introduction to Python", "3 hrs" (or "Until completed")
+    if (/^\d{1,3}[.)]?$/.test(l1) && l2 && !/^\d{1,3}[.)]?$/.test(l2) && l3 && durOnlyRe.test(l3)) {
+      lines.push(`${l1.replace(/[.)]$/, '')} ${l2} ${l3}`);
       i += 2;
+    // Case 2: pdf-parse split 2 columns into 2 lines: "1", "Introduction to React"
+    } else if (/^\d{1,3}[.)]?$/.test(l1) && l2 && !/^\d{1,3}[.)]?$/.test(l2) && !durOnlyRe.test(l2)) {
+      lines.push(`${l1.replace(/[.)]$/, '')} ${l2}`);
+      i += 1;
+    // Case 3: Pipe or multi-tab delimited row -> normalize separators to single spaces while keeping duration at end
+    } else if (l1.includes('|') || l1.includes('\t')) {
+      const cells = l1.split(/\||\t+/).map(c => c.trim()).filter(Boolean);
+      lines.push(cells.join(' '));
     } else {
       lines.push(l1);
     }
@@ -581,10 +590,10 @@ function splitTextIntoModules(rawText, domainKey = 'general') {
 
   // 2A-HIERARCHICAL: Line-by-line Section Heading + Numbered Topics Parser
   // Preserves exact PDF hierarchy (e.g. "Front End Technologies" -> topics 1..15, "Databases" -> topics 1..10)
-  const rawSectionLines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const rawSectionLines = normalizeTableLines(cleaned);
   const mergedLines = [];
   const durEndRe = /\b(\d+(?:\.\d+)?[ \t]*(?:hrs?|hours?|mins?|minutes?)|Until[ \t]+completed)\s*$/i;
-  const numStartRe = /^\d{1,3}\s*[.)]\s+/;
+  const numStartRe = /^\d{1,3}\s*[.)]?\s+(?=[A-Za-z])/;
 
   for (let i = 0; i < rawSectionLines.length; i++) {
     const line = rawSectionLines[i];

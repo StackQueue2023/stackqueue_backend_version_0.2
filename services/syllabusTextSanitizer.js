@@ -62,8 +62,10 @@ function isCorruptedOrNoise(text) {
   const letters = normalized.match(/[a-zA-Z]/g) || [];
   if (letters.length < 2) return true;
 
-  // Words check: allow valid English words & standard programming acronyms
-  const rawWords = normalized.split(/[\s,.\-–—/()]+/).filter(w => w.length >= 1);
+  // Words check: allow valid English words & standard programming acronyms (ignore pure numbers, duration units, and & symbols in ratio)
+  const rawWords = normalized
+    .split(/[\s,.\-–—/()]+/)
+    .filter(w => w.length >= 1 && !/^\d+$/.test(w) && !/^\d*(?:hrs?|mins?)$/i.test(w) && !/^[&+]+$/.test(w));
   if (rawWords.length === 0) return true;
 
   let validWordCount = 0;
