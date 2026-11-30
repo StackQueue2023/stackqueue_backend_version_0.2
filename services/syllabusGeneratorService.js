@@ -344,9 +344,118 @@ function extractPdfTextNative(buffer) {
     return out;
   };
 
-  const decodeHexPdfString = (hex) => {
+  const decodeUtf16Hex = (hex) => {
     const clean = hex.replace(/\s+/g, '');
     if (!clean) return '';
+    const buf = Buffer.from(clean.length % 2 === 1 ? clean + '0' : clean, 'hex');
+    if (buf.length >= 2 && buf.length % 2 === 0) {
+      let s = '';
+      for (let i = 0; i + 1 < buf.length; i += 2) {
+        const code = (buf[i] << 8) | buf[i + 1];
+        if (code > 0) s += String.fromCharCode(code);
+      }
+      return s;
+    }
+    return buf.toString('latin1');
+  };
+
+  const raw = buffer.toString('latin1');
+
+  // Step 1: Parse all ToUnicode CMap streams (by PDF objId and merged fallback)
+  const cmapsByObj = new Map();
+  const mergedCmap = new Map();
+  const objStreamRe = /(\d+)\s+\d+\s+obj\b[\s\S]{0,600}?stream\r?\n([\s\S]*?)\r?\n?endstream/g;
+  const parseCmapContent = (cmapText) => {
+    const map = new Map();
+    const bfcharRe = /beginbfchar([\s\S]*?)endbfchar/g;
+    let bfc;
+    while ((bfc = bfcharRe.exec(cmapText)) !== null) {
+      const pairRe = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g;
+      let pr;
+      while ((pr = pairRe.exec(bfc[1])) !== null) {
+        const src = pr[1].toUpperCase().padStart(4, '0');
+        const dst = decodeUtf16Hex(pr[2]);
+        if (dst) { map.set(src, dst); mergedCmap.set(src, dst); }
+      }
+    }
+    const bfrangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
+    let bfr;
+    while ((bfr = bfrangeRe.exec(cmapText)) !== null) {
+      const rangeRe = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(?:<([0-9a-fA-F]+)>|\[([^\]]+)\])/g;
+      let rg;
+      while ((rg = rangeRe.exec(bfr[1])) !== null) {
+        const start = parseInt(rg[1], 16);
+        const end = parseInt(rg[2], 16);
+        if (rg[3]) {
+          let dstCode = parseInt(rg[3], 16);
+          for (let c = start; c <= end && (c - start) <= 512; c++, dstCode++) {
+            const src = c.toString(16).toUpperCase().padStart(4, '0');
+            const ch = String.fromCharCode(dstCode);
+            map.set(src, ch);
+            mergedCmap.set(src, ch);
+          }
+        } else if (rg[4]) {
+          const arrHex = rg[4].match(/<([0-9a-fA-F]+)>/g) || [];
+          for (let idx = 0; idx < arrHex.length && (start + idx) <= end; idx++) {
+            const src = (start + idx).toString(16).toUpperCase().padStart(4, '0');
+            const dst = decodeUtf16Hex(arrHex[idx].slice(1, -1));
+            if (dst) { map.set(src, dst); mergedCmap.set(src, dst); }
+          }
+        }
+      }
+    }
+    return map;
+  };
+
+  let om;
+  while ((om = objStreamRe.exec(raw)) !== null) {
+    const objId = om[1];
+    const sBuf = Buffer.from(om[2], 'latin1');
+    let dec = '';
+    try { dec = zlib.inflateSync(sBuf).toString('latin1'); } catch (_) {
+      try { dec = zlib.inflateRawSync(sBuf).toString('latin1'); } catch (__) { dec = om[2]; }
+    }
+    if (dec.includes('beginbfchar') || dec.includes('beginbfrange')) {
+      cmapsByObj.set(objId, parseCmapContent(dec));
+    }
+  }
+
+  // Map font names (/F1, /F2, ...) -> CMap via /ToUnicode <objId> 0 R
+  const fontCmaps = new Map();
+  const fontRefRe = /\/(F\d+)\s+(\d+)\s+\d+\s+R/g;
+  const fontObjToUnicode = new Map();
+  const toUniObjRe = /(\d+)\s+\d+\s+obj\b[\s\S]{0,800}?\/ToUnicode\s+(\d+)\s+\d+\s+R/g;
+  let tu;
+  while ((tu = toUniObjRe.exec(raw)) !== null) {
+    fontObjToUnicode.set(tu[1], tu[2]);
+  }
+  let fr;
+  while ((fr = fontRefRe.exec(raw)) !== null) {
+    const cmapObjId = fontObjToUnicode.get(fr[2]);
+    if (cmapObjId && cmapsByObj.has(cmapObjId)) {
+      fontCmaps.set(fr[1], cmapsByObj.get(cmapObjId));
+    }
+  }
+
+  const decodeHexPdfString = (hex, activeFont) => {
+    const clean = hex.replace(/\s+/g, '').toUpperCase();
+    if (!clean) return '';
+    const cmap = (activeFont && fontCmaps.get(activeFont)) || mergedCmap;
+    if (cmap && cmap.size > 0 && clean.length >= 4 && clean.length % 4 === 0) {
+      let mapped = '';
+      let hits = 0;
+      for (let i = 0; i < clean.length; i += 4) {
+        const code = clean.slice(i, i + 4);
+        if (cmap.has(code)) {
+          mapped += cmap.get(code);
+          hits++;
+        } else {
+          const fallbackCode = parseInt(code, 16);
+          if (fallbackCode >= 32 && fallbackCode <= 126) mapped += String.fromCharCode(fallbackCode);
+        }
+      }
+      if (hits > 0) return mapped;
+    }
     const buf = Buffer.from(clean.length % 2 === 1 ? clean + '0' : clean, 'hex');
     if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
       let s = '';
@@ -358,7 +467,6 @@ function extractPdfTextNative(buffer) {
     return buf.toString('latin1');
   };
 
-  const raw = buffer.toString('latin1');
   const streamRegex = /stream\r?\n([\s\S]*?)\r?\n?endstream/g;
   const extractedChunks = [];
 
@@ -379,25 +487,28 @@ function extractPdfTextNative(buffer) {
 
     if (!content.includes('BT') && !content.includes('Tj') && !content.includes('TJ')) continue;
 
-    // Extract text tokens in order from BT...ET or whole stream
-    const opRegex = /\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")|\[((?:[^\[\]]|\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>)*)\]\s*TJ|<([0-9a-fA-F\s]+)>\s*Tj|\b(T\*|Td|TD|Tm|ET)\b/g;
+    // Extract text tokens in order from BT...ET or whole stream, tracking active font /F...
+    const opRegex = /\/(F\d+)\s+[\d.]+\s+Tf|\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")|\[((?:[^\[\]]|\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>)*)\]\s*TJ|<([0-9a-fA-F\s]+)>\s*Tj|\b(T\*|Td|TD|Tm|ET)\b/g;
     let lineBuf = '';
+    let activeFont = null;
     let op;
     while ((op = opRegex.exec(content)) !== null) {
       if (op[1] !== undefined) {
-        lineBuf += unescapePdfString(op[1]);
+        activeFont = op[1];
       } else if (op[2] !== undefined) {
-        const arr = op[2];
+        lineBuf += unescapePdfString(op[2]);
+      } else if (op[3] !== undefined) {
+        const arr = op[3];
         const elemRe = /\(((?:\\.|[^\\()])*)\)|<([0-9a-fA-F\s]+)>|(-?\d+(?:\.\d+)?)/g;
         let el;
         while ((el = elemRe.exec(arr)) !== null) {
           if (el[1] !== undefined) lineBuf += unescapePdfString(el[1]);
-          else if (el[2] !== undefined) lineBuf += decodeHexPdfString(el[2]);
+          else if (el[2] !== undefined) lineBuf += decodeHexPdfString(el[2], activeFont);
           else if (el[3] !== undefined && Number(el[3]) < -120) lineBuf += ' ';
         }
-      } else if (op[3] !== undefined) {
-        lineBuf += decodeHexPdfString(op[3]);
-      } else if (op[4]) {
+      } else if (op[4] !== undefined) {
+        lineBuf += decodeHexPdfString(op[4], activeFont);
+      } else if (op[5]) {
         if (lineBuf.trim()) {
           extractedChunks.push(lineBuf.trim());
           lineBuf = '';
@@ -532,16 +643,33 @@ function normalizeTableLines(rawText) {
     const l2 = rawLines[i + 1];
     const l3 = rawLines[i + 2];
 
-    // Case 1: pdf-parse split 3 columns into 3 lines: "1", "Introduction to Python", "3 hrs" (or "Until completed")
-    if (/^\d{1,3}[.)]?$/.test(l1) && l2 && !/^\d{1,3}[.)]?$/.test(l2) && l3 && durOnlyRe.test(l3)) {
-      lines.push(`${l1.replace(/[.)]$/, '')} ${l2} ${l3}`);
-      i += 2;
-    // Case 2: pdf-parse split 2 columns into 2 lines: "1", "Introduction to React"
-    } else if (/^\d{1,3}[.)]?$/.test(l1) && l2 && !/^\d{1,3}[.)]?$/.test(l2) && !durOnlyRe.test(l2)) {
-      lines.push(`${l1.replace(/[.)]$/, '')} ${l2}`);
-      i += 1;
+    // Case 1: pdf-parse / native split 3 columns into 3+ lines: "1", "Introduction to Python", ..., "3 hrs" (or "Until completed")
+    if (/^\d{1,3}[.)]?$/.test(l1) && l2 && !/^\d{1,3}[.)]?$/.test(l2)) {
+      const parts = [l1.replace(/[.)]$/, '')];
+      let j = i + 1;
+      let joined = false;
+      while (j < rawLines.length && (j - i) <= 5) {
+        const cur = rawLines[j];
+        if (/^\d{1,3}[.)]?$/.test(cur)) break;
+        parts.push(cur);
+        if (durOnlyRe.test(cur)) {
+          lines.push(parts.join(' '));
+          i = j;
+          joined = true;
+          break;
+        }
+        j++;
+      }
+      if (joined) continue;
+      // Case 2: 2 columns without duration: "1", "Introduction to React"
+      if (!durOnlyRe.test(l2)) {
+        lines.push(`${l1.replace(/[.)]$/, '')} ${l2}`);
+        i += 1;
+        continue;
+      }
+    }
     // Case 3: Pipe or multi-tab delimited row -> normalize separators to single spaces while keeping duration at end
-    } else if (l1.includes('|') || l1.includes('\t')) {
+    if (l1.includes('|') || l1.includes('\t')) {
       const cells = l1.split(/\||\t+/).map(c => c.trim()).filter(Boolean);
       lines.push(cells.join(' '));
     } else {
@@ -1265,6 +1393,7 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
 
 module.exports = {
   extractTextFromPdf,
+  extractPdfTextNative,
   isReadableSyllabusText,
   isCorruptedOrNoise,
   sanitizeTopicString,
