@@ -909,7 +909,7 @@ exports.updateCourse = async (req, res) => {
     }
     if (description !== undefined) course.description = description.trim();
     
-    // Maintain Associated Domain directly as the primary classification
+    // Maintain Associated Domain / Category directly as the primary classification
     const targetDomainName = (req.body.domain && req.body.domain.trim()) || (req.body.category && req.body.category.trim());
     if (targetDomainName) {
       course.domain = targetDomainName;
@@ -921,9 +921,10 @@ exports.updateCourse = async (req, res) => {
         course.domainId = domObj._id;
         course.domain = domObj.name;
         course.category = domObj.name;
+      } else {
+        course.domainId = null;
       }
-    }
-    if (req.body.domainId) {
+    } else if (req.body.domainId) {
       const domObj = await Domain.findById(req.body.domainId);
       if (domObj) {
         course.domainId = domObj._id;
