@@ -138,7 +138,7 @@ async function processSyllabusForCourseOrInternship(courseOrInternship, type = '
 
   // If PDF file uploaded via multer
   if (req.file) {
-    const extracted = await extractTextFromPdf(req.file.buffer);
+    const extracted = await extractTextFromPdf(req.file.buffer, courseOrInternship.title, domainSlug);
     if (!extracted || !isReadableSyllabusText(extracted)) {
       throw new Error('Unable to extract readable text from the uploaded PDF. The file may be corrupt, scanned, or empty. Please upload a valid text-based PDF syllabus.');
     }

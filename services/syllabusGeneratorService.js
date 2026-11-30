@@ -38,15 +38,15 @@ function isReadableSyllabusText(text) {
   if (/<rdf:Description/i.test(trimmed)) return false;
   if (/<x:xmpmeta/i.test(trimmed)) return false;
 
-  // Check character distribution: readable text should be predominantly standard letters, digits, and whitespace
-  const printableMatches = trimmed.match(/[a-zA-Z0-9\s.,!?:;()\-–—'"/\\&#+@_]/g) || [];
+  // Check character distribution: readable text should be predominantly standard letters, digits, punctuation, and bullets
+  const printableMatches = trimmed.match(/[a-zA-Z0-9\s.,!?:;()\-–—'"/\\&#+@_%[\]|•●▪◦→⇒’‘“”\u00A0]/g) || [];
   const printableRatio = printableMatches.length / trimmed.length;
-  if (printableRatio < 0.78) return false;
+  if (printableRatio < 0.72) return false;
 
-  // Must have a healthy ratio of regular alphabetic characters (at least 35% letters)
+  // Must have a healthy ratio of regular alphabetic characters (at least 25% letters)
   const alphaMatches = trimmed.match(/[a-zA-Z]/g) || [];
   const alphaRatio = alphaMatches.length / trimmed.length;
-  if (alphaRatio < 0.35) return false;
+  if (alphaRatio < 0.25) return false;
 
   // Check for binary gibberish symbols clustering (e.g. 7Y!fk& &9+7]|w{ TTZx)
   const suspiciousClusters = trimmed.match(/[%&|{}\]\[\\^~`$*]{3,}/g);
@@ -557,9 +557,9 @@ function splitTextIntoModules(rawText, domainKey = 'general') {
   let cleaned = rawText
     .replace(/STACK\s+QUEUE[\s\S]*?(?:Salem(?:\s*-\s*\d+)?|636010|Tamil\s+Nadu(?:\s*\d+)?)/gi, '\n')
     .replace(/(?:First\s+Floor|Calicut|Sankari\s+Main\s+R(?:oa)?d|Kondalampatti|bus\s+stop\s+opp\.?|Salem\s*-\s*\d+|Kalikottai|Sandaipet|Tamil\s+Nadu|636010)/gi, ' ')
-    .replace(/Course\s+Fees?\s*(?::\s*)?(?:(?:Rs\.?|INR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
-    .replace(/(?:Tuition\s+Fees?|Total\s+Fees?|Fee\s+Structure)\s*(?::\s*)?(?:(?:Rs\.?|INR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
-    .replace(/(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:\/-)?/gi, ' ')
+    .replace(/\bCourse\s+Fees?\s*(?::\s*)?(?:(?:\bRs\.?|\bINR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
+    .replace(/\b(?:Tuition\s+Fees?|Total\s+Fees?|Fee\s+Structure)\s*(?::\s*)?(?:(?:\bRs\.?|\bINR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
+    .replace(/(?:\bRs\.?|\bINR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:\/-)?/gi, ' ')
     .replace(/Course\s+Duration\s*(?::\s*)?[\d+.\s]*(?:hours?|hrs?)?/gi, ' ')
     .replace(/(?:ADVANCE|CORE|FULL\s+STACK)?\s*(?:JAVA|PYTHON|REACT|WEB|NODE|ANGULAR|C\+\+|CPP|MONGODB|FULL\s+STACK\s+WEB\s+DEVELOPMENT)?\s*(?:\([^)]*\))?\s*SYLLABUS/gi, ' ')
     .replace(/S\.?No\.?\s*Description\s*Duration/gi, '\n')
