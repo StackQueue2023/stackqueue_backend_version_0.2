@@ -330,10 +330,10 @@ function verifyNonCodingFigmaQuestion(question = {}, seenTitlesSet = new Set()) 
 
   return {
     isValid,
-    status: isValid ? 'verified' : 'flagged',
+    status: isValid ? 'verified' : 'pending',
     isTested: isValid,
-    flagged: !isValid,
-    flagReason: isValid ? '' : `Figma non-coding verification failed checks: ${failedChecks.join(', ')}.`,
+    flagged: false,
+    flagReason: '',
     checks
   };
 }

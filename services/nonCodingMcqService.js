@@ -68,20 +68,76 @@ const DOMAIN_OPTION_BANKS = {
     { stem: 'Which Power BI component is used to clean, transform, and shape raw data before loading it into the model?', a: 'Power Query Editor', b: 'Task Scheduler', c: 'DNS Resolver', d: 'Disk Defragmenter', ans: 'A', exp: 'Power Query Editor (M language) performs ETL transformations before data enters the semantic model.' },
     { stem: 'Which relationship cardinality is most common between a dimension lookup table and a fact table in a Star Schema?', a: 'One-to-Many (1:*)', b: 'Zero-to-Zero', c: 'Circular-to-Circular', d: 'Unlinked', ans: 'A', exp: 'In a Star Schema, each dimension key filters many rows in the fact table (One-to-Many).' },
     { stem: 'What is the advantage of using a Power BI Measure instead of a Calculated Column for aggregations?', a: 'Measures evaluate dynamically based on report filter context without bloating model size', b: 'Measures delete source tables', c: 'Measures disable slicers', d: 'Measures only work offline', ans: 'A', exp: 'Measures are computed on the fly in filter context and do not consume row-by-row RAM.' }
+  ],
+  ai_genai: [
+    { stem: 'What is the primary role of the self-attention mechanism in a Transformer model?', a: 'Weigh the contextual relevance of every token relative to every other token in a sequence', b: 'Compress PNG images into ZIP archives', c: 'Assign static IP addresses to GPUs', d: 'Replace database primary keys', ans: 'A', exp: 'Self-attention computes pairwise token relationships, enabling Transformers to capture long-range context.' },
+    { stem: 'In Retrieval-Augmented Generation (RAG), why are documents converted into vector embeddings and stored in a vector database?', a: 'To retrieve semantically relevant context chunks to ground LLM responses', b: 'To compile Java bytecode', c: 'To disable TLS encryption', d: 'To format HTML tables', ans: 'A', exp: 'Vector similarity search retrieves relevant domain chunks so the LLM answers with grounded, up-to-date facts.' },
+    { stem: 'What does the temperature parameter control during LLM text generation?', a: 'The randomness/creativity of token sampling probabilities', b: 'The CPU clock speed in GHz', c: 'The number of SQL tables', d: 'The screen resolution', ans: 'A', exp: 'Lower temperature yields deterministic outputs, while higher temperature increases diversity.' },
+    { stem: 'What is the main advantage of LoRA (Low-Rank Adaptation) when fine-tuning Large Language Models?', a: 'Trains small low-rank adapter matrices instead of updating all model weights', b: 'Deletes the pre-trained tokenizer', c: 'Converts models into spreadsheets', d: 'Removes attention layers', ans: 'A', exp: 'LoRA drastically reduces GPU memory and training time by freezing base weights and training compact adapters.' }
+  ],
+  devops: [
+    { stem: 'In Kubernetes, what is the smallest deployable computing unit that can hold one or more tightly coupled containers?', a: 'Pod', b: 'Bucket', c: 'Subnet', d: 'Schema', ans: 'A', exp: 'A Kubernetes Pod encapsulates one or more containers sharing storage and network namespace.' },
+    { stem: 'Why is Infrastructure as Code (IaC) with Terraform preferred over manual cloud console setup?', a: 'Enables version-controlled, repeatable, and auditable infrastructure provisioning', b: 'Disables automated backups', c: 'Removes authentication from APIs', d: 'Prevents container builds', ans: 'A', exp: 'Terraform declarative templates ensure consistent, repeatable environments across dev, staging, and prod.' },
+    { stem: 'What is the core objective of a CI/CD pipeline?', a: 'Automate building, testing, and safely deploying code changes', b: 'Manually copy files via USB', c: 'Skip unit tests in production', d: 'Disable source control', ans: 'A', exp: 'CI/CD automates integration, automated testing, and reliable deployment.' },
+    { stem: 'In Docker, what does a Dockerfile define?', a: 'Step-by-step instructions to build a reproducible container image', b: 'A relational database join', c: 'An SSL certificate authority', d: 'A DNS zone file', ans: 'A', exp: 'A Dockerfile specifies base image, dependencies, files, and startup command for an image.' }
+  ],
+  data_engineering: [
+    { stem: 'What problem does a Lakehouse architecture (such as Databricks Delta Lake) solve?', a: 'Combines data lake scalability with ACID transactions and warehouse reliability', b: 'Replaces web browsers', c: 'Generates CSS animations', d: 'Manages Wi-Fi routers', ans: 'A', exp: 'Lakehouse platforms provide ACID transactions, schema enforcement, and BI performance directly on cloud object storage.' },
+    { stem: 'In Apache Kafka, what is a Topic?', a: 'A named, partitioned append-only log stream to which producers publish events', b: 'A CSS grid layout', c: 'A UI wireframe component', d: 'A firewall port rule', ans: 'A', exp: 'Kafka Topics organize event streams into partitions for scalable, fault-tolerant publish-subscribe messaging.' },
+    { stem: 'Why does Apache Spark outperform traditional disk-heavy MapReduce for iterative workloads?', a: 'Performs in-memory distributed computation across DAG stages', b: 'Stores everything in a single browser cookie', c: 'Runs only on single-core CPUs', d: 'Disables partitioning', ans: 'A', exp: 'Spark keeps intermediate datasets in memory and optimizes execution via a DAG scheduler.' },
+    { stem: 'In Snowflake, what is the benefit of separating compute (Virtual Warehouses) from storage?', a: 'Compute clusters can scale or pause independently without duplicating stored data', b: 'Storage is deleted after every query', c: 'Only one user can query per day', d: 'SQL joins are disabled', ans: 'A', exp: 'Decoupled compute and storage lets teams scale query concurrency independently and pay only for active compute.' }
+  ],
+  erp: [
+    { stem: 'In enterprise systems, what is the primary role of an ERP platform like SAP S/4HANA or Oracle ERP Cloud?', a: 'Unify core finance, supply chain, procurement, and operations on a single data model', b: 'Edit vector logos', c: 'Compile mobile APK binaries', d: 'Host DNS nameservers', ans: 'A', exp: 'ERP integrates cross-departmental business processes and financial data into one unified system of record.' },
+    { stem: 'In ServiceNow ITSM, what is the difference between an Incident and a Problem?', a: 'An Incident is an unplanned service interruption; a Problem is the underlying root cause', b: 'They are identical terms', c: 'A Problem is a UI theme', d: 'An Incident is a database backup', ans: 'A', exp: 'ITSM restores service quickly for Incidents while Problem Management investigates and eliminates root causes.' },
+    { stem: 'In Salesforce CRM, what is a Lead vs an Opportunity?', a: 'A Lead is an unqualified prospect; an Opportunity is a qualified sales deal in the pipeline', b: 'A Lead is a server log', c: 'An Opportunity is a CSS rule', d: 'Both are SQL indexes', ans: 'A', exp: 'Qualified Leads are converted into Accounts, Contacts, and Opportunities to track revenue stages.' },
+    { stem: 'Why do enterprise platforms enforce Role-Based Access Control (RBAC)?', a: 'Ensure users only access modules and records authorized for their business role', b: 'Allow everyone admin delete rights', c: 'Disable audit trails', d: 'Slow down logins', ans: 'A', exp: 'RBAC enforces separation of duties and protects sensitive financial and customer data.' }
+  ],
+  database: [
+    { stem: 'What does ACID stand for in relational database transactions (PostgreSQL, MySQL, Oracle)?', a: 'Atomicity, Consistency, Isolation, Durability', b: 'Access, Cache, Index, Delete', c: 'Async, Cloud, Input, Data', d: 'Array, Class, Interface, Domain', ans: 'A', exp: 'ACID guarantees reliable transaction processing even under concurrent access or system failures.' },
+    { stem: 'When is a B-Tree index most beneficial in a database table?', a: 'Speeding up equality and range lookups on frequently queried columns', b: 'Increasing disk fragmentation', c: 'Disabling primary keys', d: 'Encrypting HTML templates', ans: 'A', exp: 'Indexes avoid full table scans by providing logarithmic-time lookup paths.' },
+    { stem: 'In MongoDB, what is a Document?', a: 'A BSON/JSON-like record containing key-value pairs stored inside a collection', b: 'A PDF attachment only', c: 'A network subnet mask', d: 'A CSS stylesheet', ans: 'A', exp: 'MongoDB stores records as flexible BSON documents grouped into collections.' },
+    { stem: 'What is the purpose of database normalization (1NF, 2NF, 3NF)?', a: 'Reduce data redundancy and prevent update/insert/delete anomalies', b: 'Duplicate every column across tables', c: 'Remove foreign keys', d: 'Convert SQL into images', ans: 'A', exp: 'Normalization structures relational tables cleanly so facts are stored once and linked via keys.' }
+  ],
+  emerging: [
+    { stem: 'In Internet of Things (IoT) architectures, why is MQTT widely used for sensor telemetry?', a: 'It is a lightweight publish-subscribe protocol designed for constrained devices and low bandwidth', b: 'It renders 3D game shaders', c: 'It replaces relational joins', d: 'It compiles Swift apps', ans: 'A', exp: 'MQTT minimizes packet overhead and supports reliable QoS levels over intermittent networks.' },
+    { stem: 'What is the primary benefit of Edge Computing in IoT and real-time systems?', a: 'Processes data close to the source to reduce latency and backhaul bandwidth', b: 'Forces every sensor packet to wait for manual approval', c: 'Removes local caching', d: 'Disables encryption', ans: 'A', exp: 'Edge nodes run inference and filtering locally, enabling millisecond response times.' },
+    { stem: 'In Blockchain systems, what makes a recorded ledger tamper-evident?', a: 'Each block includes the cryptographic hash of the previous block', b: 'Data is stored in plain text cookies', c: 'Only one centralized admin edits rows', d: 'Hashes are randomly deleted', ans: 'A', exp: 'Cryptographic hash chaining ensures altering any historical block invalidates all subsequent blocks.' },
+    { stem: 'What is a Digital Twin in industrial engineering?', a: 'A real-time virtual replica of a physical asset updated continuously with sensor data', b: 'A duplicate user password', c: 'A static PDF brochure', d: 'A backup Wi-Fi router', ans: 'A', exp: 'Digital Twins mirror physical systems in real time to simulate, monitor, and predict maintenance needs.' }
+  ],
+  it_management: [
+    { stem: 'In ITIL 4, what is the primary focus of the Service Value System (SVS)?', a: 'Co-creating value for stakeholders through governed, continual-improvement IT services', b: 'Writing assembly code', c: 'Designing mobile icons', d: 'Bypassing change control', ans: 'A', exp: 'ITIL 4 SVS aligns governance, practices, and continual improvement to deliver business value.' },
+    { stem: 'In Scrum, what is the main purpose of a Sprint Retrospective?', a: 'Inspect how the team worked together and identify actionable process improvements', b: 'Assign blame for bugs', c: 'Write production SQL migrations', d: 'Approve vendor invoices', ans: 'A', exp: 'Retrospectives drive continuous team improvement at the end of every Sprint.' },
+    { stem: 'What is the Critical Path in IT Project Management?', a: 'The longest sequence of dependent tasks that determines the minimum project duration', b: 'The cheapest server tier', c: 'The list of optional UI colors', d: 'A deleted code branch', ans: 'A', exp: 'Any delay on a Critical Path task directly delays the overall project completion date.' },
+    { stem: 'In Business Analysis, what is the purpose of a Requirements Traceability Matrix (RTM)?', a: 'Link business requirements through design, implementation, and test cases to verify coverage', b: 'Store user passwords', c: 'Configure DNS records', d: 'Compress video assets', ans: 'A', exp: 'An RTM ensures every stakeholder requirement is implemented and verified without scope gaps.' }
+  ],
+  mobile: [
+    { stem: 'In Flutter, how is the user interface constructed?', a: 'As a declarative tree of immutable Widgets rebuilt efficiently on state changes', b: 'Using raw SQL triggers', c: 'Using Bash cron scripts', d: 'Through server-side BIOS calls', ans: 'A', exp: 'Flutter composes UIs from nested Stateless and Stateful Widgets rendered via its high-speed engine.' },
+    { stem: 'What is the key advantage of React Native’s cross-platform architecture?', a: 'Shares JavaScript/TypeScript business logic while rendering native platform UI components', b: 'Requires separate Cobol compilers', c: 'Runs only in desktop terminals', d: 'Disables touch events', ans: 'A', exp: 'React Native bridges JS logic to native iOS and Android UI views for near-native UX.' },
+    { stem: 'In Android Kotlin development, why are Coroutines preferred for network and DB calls?', a: 'They perform asynchronous non-blocking work cleanly without blocking the main UI thread', b: 'They freeze the screen during API calls', c: 'They disable HTTPS', d: 'They delete local storage', ans: 'A', exp: 'Kotlin Coroutines keep the main UI thread responsive while suspending background I/O cleanly.' },
+    { stem: 'In Mobile Application Security, why should sensitive tokens be stored in Keychain (iOS) or Keystore (Android) instead of plain SharedPreferences?', a: 'Hardware-backed encrypted storage protects credentials from unauthorized extraction', b: 'Plain text files load faster in browsers', c: 'Keystore disables TLS', d: 'SharedPreferences expires every second', ans: 'A', exp: 'Platform Keychain/Keystore encrypts secrets at rest using OS-level security enclaves.' }
   ]
 };
 
 function resolveDomainBank(domainOrTitle = '') {
   const s = String(domainOrTitle).toLowerCase();
-  if (/cyber|hack|security|penetration/.test(s)) return DOMAIN_OPTION_BANKS.cybersecurity;
-  if (/network|subnet|routing|cisco/.test(s)) return DOMAIN_OPTION_BANKS.networking;
-  if (/cloud|aws|azure|gcp|devops|docker|kubernetes/.test(s)) return DOMAIN_OPTION_BANKS.cloud;
+  if (/generative\s*ai|agentic\s*ai|\bllm\b|\brag\b|machine\s*learning|\bdeep\s*learning|\bnlp\b|artificial\s*intelligence/.test(s)) return DOMAIN_OPTION_BANKS.ai_genai;
+  if (/uipath|power\s*automate|automation\s*anywhere|blue\s*prism|\brpa\b|intelligent\s*process|robotic\s*process/.test(s)) return DOMAIN_OPTION_BANKS.rpa;
+  if (/kubernetes|docker|terraform|jenkins|ci\/cd|devsecops|devops/.test(s)) return DOMAIN_OPTION_BANKS.devops;
+  if (/cyber|hack|security|penetration|soc\s*analyst|siem/.test(s)) return DOMAIN_OPTION_BANKS.cybersecurity;
+  if (/network|subnet|routing|cisco|ccna|ccnp|linux\s*admin|windows\s*server/.test(s)) return DOMAIN_OPTION_BANKS.networking;
+  if (/cloud|aws|azure|gcp/.test(s)) return DOMAIN_OPTION_BANKS.cloud;
+  if (/databricks|snowflake|spark|kafka|data\s*engineering|big\s*data/.test(s)) return DOMAIN_OPTION_BANKS.data_engineering;
+  if (/sap\b|salesforce|servicenow|dynamics\s*365|oracle\s*erp|\berp\b/.test(s)) return DOMAIN_OPTION_BANKS.erp;
   if (/power\s*bi|dax|tableau/.test(s)) return DOMAIN_OPTION_BANKS.powerbi;
+  if (/postgres|mongo|mysql|oracle\s*database|pl\/sql|sql\s*server|database/.test(s)) return DOMAIN_OPTION_BANKS.database;
+  if (/flutter|react\s*native|kotlin|swift|mobile\s*app/.test(s)) return DOMAIN_OPTION_BANKS.mobile;
+  if (/iot|internet\s*of\s*things|blockchain|edge\s*computing|robotics|digital\s*twin/.test(s)) return DOMAIN_OPTION_BANKS.emerging;
+  if (/itil|agile|scrum|project\s*management|business\s*analysis|enterprise\s*architecture/.test(s)) return DOMAIN_OPTION_BANKS.it_management;
   if (/hr|human\s*resource|recruit|talent|payroll/.test(s)) return DOMAIN_OPTION_BANKS.hr;
   if (/analytic|excel|bi|data/.test(s)) return DOMAIN_OPTION_BANKS.analytics;
-  if (/test|qa|selenium/.test(s)) return DOMAIN_OPTION_BANKS.testing;
+  if (/test|qa|selenium|playwright|cypress|postman|jmeter/.test(s)) return DOMAIN_OPTION_BANKS.testing;
   if (/market|seo|campaign/.test(s)) return DOMAIN_OPTION_BANKS.marketing;
-  if (/rpa|robotic/.test(s)) return DOMAIN_OPTION_BANKS.rpa;
   if (/cad|catia|solidworks|creo/.test(s)) return DOMAIN_OPTION_BANKS.cad;
   return DOMAIN_OPTION_BANKS.analytics;
 }
@@ -90,8 +146,9 @@ function generateCourseSpecificMcq({ courseTitle, domain, moduleTitle, topic, di
   const bank = resolveDomainBank(`${domain} ${courseTitle} ${topic}`);
   const base = bank[(order - 1) % bank.length];
   const topicLabel = topic || moduleTitle || courseTitle || 'Core Concept';
+  const variantTag = order > bank.length ? ` · Scenario ${Math.ceil(order / bank.length)}` : '';
 
-  const questionTitle = `[${topicLabel}] ${base.stem}`;
+  const questionTitle = `[${topicLabel}${variantTag}] ${base.stem}`;
   return {
     title: questionTitle,
     description: `Topic: ${topicLabel} (${moduleTitle || courseTitle}). Select the single most accurate answer from options A, B, C, or D.`,

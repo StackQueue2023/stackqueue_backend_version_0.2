@@ -151,8 +151,24 @@ const SUBJECT_CATALOG = [
       /\bartificial\s*intelligence\b/i, /\bdeep\s*learning\b/i, /\bneural\s*network/i, /\btensorflow\b/i,
       /\bpytorch\b/i, /\bnlp\b/i, /\bllm\b/i, /\bgenerative\s*ai\b/i, /\bcomputer\s*vision\b/i
     ],
-    titlePatterns: [/\bartificial\s*intelligence\b/i, /\bdeep\s*learning\b/i, /\bgenerative\s*ai\b/i, /\bai\b/i],
+    titlePatterns: [/\bartificial\s*intelligence\b/i, /\bdeep\s*learning\b/i, /\bgenerative\s*ai\b/i, /\bagentic\s*ai\b/i, /\bllm\b/i, /\brag\b/i, /\bai\b/i],
     techKeywords: ['Python', 'PyTorch', 'TensorFlow', 'NLP', 'Neural Networks']
+  },
+  {
+    subjectCategory: 'Business Intelligence',
+    learningType: 'ANALYSIS',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'ANALYSIS', 'SCENARIO_BASED', 'REAL_WORLD_APPLICATION'],
+    practicalRequirements: ['DAX & Calculations', 'Data Modeling', 'Interactive Dashboards', 'KPI Reporting'],
+    syllabusPatterns: [
+      /\bpower\s*bi\b/i, /\btableau\b/i, /\bdax\b/i, /\bpower\s*query\b/i, /\bbusiness\s*analytics\b/i,
+      /\bpredictive\s*analytics\b/i, /\bbusiness\s*intelligence\b/i
+    ],
+    titlePatterns: [/\bpower\s*bi\b/i, /\btableau\b/i, /\bbusiness\s*analytics\b/i, /\bpredictive\s*analytics\b/i],
+    techKeywords: ['Power BI', 'Tableau', 'DAX', 'Business Analytics', 'KPI Dashboards']
   },
   {
     subjectCategory: 'Data Analytics',
@@ -164,11 +180,11 @@ const SUBJECT_CATALOG = [
     supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'PROBLEM_SOLVING', 'ANALYSIS', 'SCENARIO_BASED', 'REAL_WORLD_APPLICATION'],
     practicalRequirements: ['Data Cleaning', 'Exploratory Data Analysis', 'SQL Aggregation', 'KPI Dashboards'],
     syllabusPatterns: [
-      /\bdata\s*analytics\b/i, /\bdata\s*science\b/i, /\bpandas\b/i, /\bnumpy\b/i, /\bpower\s*bi\b/i,
-      /\btableau\b/i, /\bmatplotlib\b/i, /\bexploratory\s*data\b/i, /\bstatistics\b/i
+      /\bdata\s*analytics\b/i, /\bdata\s*science\b/i, /\bpandas\b/i, /\bnumpy\b/i,
+      /\bmatplotlib\b/i, /\bexploratory\s*data\b/i, /\bstatistics\b/i
     ],
-    titlePatterns: [/\bdata\s*analytics\b/i, /\bdata\s*science\b/i, /\bpower\s*bi\b/i, /\btableau\b/i],
-    techKeywords: ['Python', 'Pandas', 'SQL', 'Power BI', 'Tableau', 'Statistics']
+    titlePatterns: [/\bdata\s*analytics\b/i, /\bdata\s*science\b/i],
+    techKeywords: ['Python', 'Pandas', 'SQL', 'Statistics']
   },
   {
     subjectCategory: 'DevOps',
@@ -296,6 +312,71 @@ const SUBJECT_CATALOG = [
     ],
     titlePatterns: [/\bbusiness\b/i, /\bmanagement\b/i, /\bmba\b/i, /\bproject\s*management\b/i],
     techKeywords: ['Agile', 'Scrum', 'Business Strategy', 'Operations', 'KPI Analysis']
+  },
+  {
+    subjectCategory: 'RPA & Intelligent Automation',
+    learningType: 'SIMULATION',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'SCENARIO_BASED', 'REAL_WORLD_APPLICATION'],
+    practicalRequirements: ['Workflow Automation', 'Selectors & UI Automation', 'Orchestrator Queues', 'Exception Handling'],
+    syllabusPatterns: [/\buipath\b/i, /\bpower\s*automate\b/i, /\bautomation\s*anywhere\b/i, /\bblue\s*prism\b/i, /\brpa\b/i, /\bintelligent\s*process\s*automation\b/i],
+    titlePatterns: [/\buipath\b/i, /\bpower\s*automate\b/i, /\bautomation\s*anywhere\b/i, /\bblue\s*prism\b/i, /\brpa\b/i, /\bipa\b/i],
+    techKeywords: ['UiPath', 'Power Automate', 'Automation Anywhere', 'Blue Prism', 'RPA']
+  },
+  {
+    subjectCategory: 'Data Engineering & Big Data',
+    learningType: 'ANALYSIS',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'SCENARIO_BASED', 'ANALYSIS'],
+    practicalRequirements: ['Lakehouse Architecture', 'Streaming Pipelines', 'ETL & Partitioning', 'Distributed Processing'],
+    syllabusPatterns: [/\bdatabricks\b/i, /\bsnowflake\b/i, /\bapache\s*spark\b/i, /\bapache\s*kafka\b/i, /\bdata\s*engineering\b/i, /\bbig\s*data\b/i],
+    titlePatterns: [/\bdatabricks\b/i, /\bsnowflake\b/i, /\bspark\b/i, /\bkafka\b/i, /\bdata\s*engineering\b/i],
+    techKeywords: ['Databricks', 'Snowflake', 'Apache Spark', 'Apache Kafka', 'Data Engineering']
+  },
+  {
+    subjectCategory: 'Enterprise Software & ERP',
+    learningType: 'THEORY_AND_PRACTICE',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'SCENARIO_BASED', 'REAL_WORLD_APPLICATION'],
+    practicalRequirements: ['ERP Modules', 'CRM Workflows', 'ITSM & Ticketing', 'Enterprise Integration'],
+    syllabusPatterns: [/\bsap\b/i, /\bsalesforce\b/i, /\bservicenow\b/i, /\bdynamics\s*365\b/i, /\boracle\s*erp\b/i, /\berp\b/i],
+    titlePatterns: [/\bsap\b/i, /\bsalesforce\b/i, /\bservicenow\b/i, /\bdynamics\s*365\b/i, /\boracle\s*erp\b/i],
+    techKeywords: ['SAP S/4HANA', 'Salesforce CRM', 'ServiceNow', 'Dynamics 365', 'Oracle ERP']
+  },
+  {
+    subjectCategory: 'Emerging Technologies',
+    learningType: 'THEORY_AND_PRACTICE',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'SCENARIO_BASED', 'REAL_WORLD_APPLICATION'],
+    practicalRequirements: ['IoT Protocols', 'Smart Contracts', 'Edge Architecture', 'Digital Twins & Robotics'],
+    syllabusPatterns: [/\biot\b/i, /\binternet\s*of\s*things\b/i, /\bblockchain\b/i, /\bedge\s*computing\b/i, /\brobotics\b/i, /\bdigital\s*twin\b/i],
+    titlePatterns: [/\biot\b/i, /\binternet\s*of\s*things\b/i, /\bblockchain\b/i, /\bedge\s*computing\b/i, /\brobotics\b/i, /\bdigital\s*twin\b/i],
+    techKeywords: ['IoT', 'Blockchain', 'Edge Computing', 'Robotics', 'Digital Twin']
+  },
+  {
+    subjectCategory: 'IT Management & Enterprise Operations',
+    learningType: 'THEORY_AND_PRACTICE',
+    programmingLanguage: null,
+    requiredWorkspace: 'MCQ_QUIZ',
+    workspaceSupported: true,
+    evaluationMethod: 'mcq',
+    supportedQuestionTypes: ['CONCEPTUAL', 'PRACTICAL', 'SCENARIO_BASED', 'ANALYSIS'],
+    practicalRequirements: ['Service Management', 'Agile Delivery', 'Stakeholder Analysis', 'Enterprise Architecture'],
+    syllabusPatterns: [/\bitil\b/i, /\bproject\s*management\b/i, /\bbusiness\s*analysis\b/i, /\benterprise\s*architecture\b/i, /\bagile\b/i, /\bscrum\b/i],
+    titlePatterns: [/\bitil\b/i, /\bagile\b/i, /\bscrum\b/i, /\bproject\s*management\b/i, /\bbusiness\s*analysis\b/i, /\benterprise\s*architecture\b/i],
+    techKeywords: ['ITIL 4', 'Agile & Scrum', 'Project Management', 'Business Analysis', 'Enterprise Architecture']
   },
   {
     subjectCategory: 'Communication Skills',

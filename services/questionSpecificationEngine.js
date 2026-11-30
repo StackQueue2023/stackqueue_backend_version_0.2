@@ -34,7 +34,7 @@ function normalizeDomain(str) {
   if (s.includes('mongo') || s.includes('nosql') || s.includes('bson')) return 'mongodb';
   if (s.includes('sql') || s.includes('rdbms') || s.includes('mysql') || s.includes('postgres')) return 'sql';
   if (s.includes('java') && !s.includes('javascript')) return 'java';
-  if (s.includes('python') || s.includes('datascience') || s.includes('data science') || s.includes('machine learning')) return 'python';
+  if (s.includes('python') || s.includes('datascience') || s.includes('data science') || s.includes('machine learning') || s.includes('generative ai') || s.includes('agentic ai') || s.includes('deep learning') || /\bllm\b|\brag\b/.test(s)) return 'python';
   if (s.includes('cpp') || s.includes('c++')) return 'cpp';
   if (/(?:^|\W)c(?:\W|$)/.test(s) && !s.includes('css') && !s.includes('react') && !s.includes('science') && !s.includes('conceptual')) return 'c';
   if (s.includes('angular') || s.includes('typescript') || s.includes('react') || s.includes('femn') || s.includes('mern') || s.includes('javascript') || s.includes('js') || s.includes('web') || s.includes('html') || s.includes('css') || s.includes('node') || s.includes('fullstack')) return 'javascript';
@@ -104,11 +104,15 @@ function generateQuestionSpec({
   taskIndex = 1,
   variationIndex = null,
   difficulty = 'Easy',
-  scope = null
+  scope = null,
+  forceCoding = false
 }) {
   // Content-first language domain resolution:
   let normDomain;
-  if (scope && scope.language) {
+  const explicitDomainLang = normalizeDomain(domain);
+  if (explicitDomainLang && explicitDomainLang !== 'conceptual') {
+    normDomain = explicitDomainLang;
+  } else if (scope && scope.language && normalizeDomain(scope.language) !== 'conceptual') {
     normDomain = normalizeDomain(scope.language);
   } else {
     const contentText = `${topic} ${moduleTitle} ${courseTitle} ${domain}`.toLowerCase();
@@ -118,7 +122,7 @@ function generateQuestionSpec({
       normDomain = 'mongodb';
     } else if (contentText.includes('angular') || contentText.includes('typescript') || contentText.includes('react') || contentText.includes('vue') || contentText.includes('javascript') || contentText.includes('html') || contentText.includes('css')) {
       normDomain = 'javascript';
-    } else if (contentText.includes('python') || contentText.includes('django') || contentText.includes('flask')) {
+    } else if (contentText.includes('python') || contentText.includes('django') || contentText.includes('flask') || contentText.includes('generative ai') || contentText.includes('agentic ai') || contentText.includes('machine learning') || contentText.includes('deep learning') || /\b(?:llm|rag)\b/.test(contentText)) {
       normDomain = 'python';
     } else if (contentText.includes('cpp') || contentText.includes('c++')) {
       normDomain = 'cpp';
@@ -158,7 +162,7 @@ function generateQuestionSpec({
     });
   }
 
-  if (questionCategory === 'NON_CODING' || normDomain === 'conceptual') {
+  if (!forceCoding && (questionCategory === 'NON_CODING' || normDomain === 'conceptual')) {
     return buildNonCodingSpec(cleanTopicName, moduleDescription, courseTitle || normDomain, difficulty, vIdx);
   }
 

@@ -45,33 +45,50 @@ async function createAndStartSyllabusJob({
   const moduleProgressItems = [];
   const parsedModuleBlueprints = [];
 
+  const existingMods = await Module.find({
+    courseId: course._id,
+    isArchived: { $ne: true }
+  }).lean();
+  const existingByOrder = new Map(existingMods.map(m => [Number(m.order), m]));
+
+  const missingModulePayloads = [];
+  const resolvedModsByIndex = new Array(parsedModules.length);
+
   for (let i = 0; i < parsedModules.length; i++) {
     const pMod = parsedModules[i];
     const modOrder = i + 1;
-
-    let modDoc = (Array.isArray(createdModules) && createdModules[i]) ? createdModules[i] : null;
-
-    if (!modDoc) {
-      modDoc = await Module.findOne({
-        courseId: course._id,
-        order: modOrder,
-        isArchived: { $ne: true }
+    let modDoc = (Array.isArray(createdModules) && createdModules[i]) ? createdModules[i] : existingByOrder.get(modOrder);
+    if (modDoc) {
+      resolvedModsByIndex[i] = modDoc;
+    } else {
+      missingModulePayloads.push({
+        idx: i,
+        doc: {
+          courseId: course._id,
+          domain: domainKey,
+          title: pMod.title,
+          description: pMod.description || `Syllabus module covering ${pMod.title}.`,
+          topics: (Array.isArray(pMod.topics) && pMod.topics.length > 0) ? pMod.topics : [pMod.title],
+          order: modOrder,
+          syllabusVersion: currentVersion,
+          isPublished: true,
+          isArchived: false
+        }
       });
     }
+  }
 
-    if (!modDoc) {
-      modDoc = await Module.create({
-        courseId: course._id,
-        domain: domainKey,
-        title: pMod.title,
-        description: pMod.description || `Syllabus module covering ${pMod.title}.`,
-        topics: (Array.isArray(pMod.topics) && pMod.topics.length > 0) ? pMod.topics : [pMod.title],
-        order: modOrder,
-        syllabusVersion: currentVersion,
-        isPublished: true,
-        isArchived: false
-      });
+  if (missingModulePayloads.length > 0) {
+    const insertedMods = await Module.insertMany(missingModulePayloads.map(m => m.doc), { ordered: true });
+    for (let k = 0; k < missingModulePayloads.length; k++) {
+      resolvedModsByIndex[missingModulePayloads[k].idx] = insertedMods[k];
     }
+  }
+
+  for (let i = 0; i < parsedModules.length; i++) {
+    const pMod = parsedModules[i];
+    const modOrder = i + 1;
+    const modDoc = resolvedModsByIndex[i];
 
     moduleProgressItems.push({
       moduleId: modDoc._id,
@@ -366,14 +383,11 @@ async function runSyllabusJob(jobId) {
           }).catch(() => {});
         }
 
-        const taskCount = await DomainTask.countDocuments({ moduleId: mod._id, isActive: true });
-
-        // Mark module complete in job record immediately
         if (mProg) {
           mProg.moduleId = mod._id;
           mProg.status = 'completed';
           mProg.progress = 100;
-          mProg.questionsCount = taskCount;
+          mProg.questionsCount = tasksToInsert.length;
           mProg.completedAt = new Date();
           mProg.error = null;
         }
@@ -381,7 +395,9 @@ async function runSyllabusJob(jobId) {
         completedModules++;
         job.stats.completedModules = completedModules;
         job.progress = Math.min(85, Math.round((completedModules / totalModules) * 85));
-        await job.save();
+        if (completedModules === totalModules || completedModules % 5 === 0) {
+          await job.save();
+        }
 
       } catch (modErr) {
         systemLogger.error(`[SyllabusJob] Module ${modOrder} generation failure: ${modErr.message}`, {
@@ -461,7 +477,9 @@ async function runSyllabusJob(jobId) {
         onProgress: async (p) => {
           job.progress = Math.min(98, 88 + Math.round((p.percent || 0) * 0.10));
           job.currentStep = `Seeding Question Banks: Module ${p.moduleOrder} (${p.percent || 0}%)`;
-          await job.save().catch(() => {});
+          if (p.percent >= 100 || (p.moduleOrder && p.moduleOrder % 5 === 0)) {
+            await job.save().catch(() => {});
+          }
         }
       });
     } catch (bankErr) {

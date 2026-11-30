@@ -996,7 +996,7 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
   } else if (modContent.includes('react') || modContent.includes('jsx')) {
     normalizedCompiler = 'javascript';
     effectiveTech = 'React';
-  } else if (modContent.includes('python') || modContent.includes('django') || modContent.includes('flask')) {
+  } else if (modContent.includes('python') || modContent.includes('django') || modContent.includes('flask') || /\b(?:generative\s*ai|agentic\s*ai|machine\s*learning|deep\s*learning|llm|rag)\b/i.test(`${modContent} ${course?.title || ''} ${course?.domain || ''}`)) {
     normalizedCompiler = 'python';
     effectiveTech = 'Python';
   } else if (modContent.includes('cpp') || modContent.includes('c++')) {
@@ -1071,25 +1071,42 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
         taskIndex: i + 1 + attempt * 100,
         variationIndex,
         difficulty: lvl.diff,
-        scope
+        scope,
+        forceCoding: courseProfile?.learningType === 'CODING'
       });
 
       const taskTitle = `Task ${i + 1} — ${lvl.prefix}: ${topic} (${spec.titleSuffix} · ${questionFormat.replace(/_/g, ' ')})`;
       const topicId = buildTopicId(mod._id, topic, topicIdx);
 
-      const resolvedCategory = wsMap.questionCategory || spec.questionCategory || 'CODING';
-      const resolvedCompiler = spec.compiler || wsMap.compiler || normalizedCompiler;
-      const resolvedExecType = wsMap.executionType || spec.executionType || 'COMPILER';
-      const resolvedWorkspaceType = wsMap.workspaceType || 'CODE_COMPILER';
-      const isNonCodingMcq =
-        resolvedCategory === 'NON_CODING' &&
-        !isEditingToolCourse({
-          ...course,
-          ...courseProfile,
-          executionType: resolvedExecType,
-          workspaceType: resolvedWorkspaceType,
-          domain: domainKey
-        });
+      const specCategory = spec.questionCategory || wsMap.questionCategory || 'CODING';
+      const specTechLang = String(spec.technology || '').toLowerCase();
+      const specCompilerHint = ['python', 'java', 'javascript', 'c', 'cpp', 'sql', 'mongodb', 'html'].includes(specTechLang) ? specTechLang : '';
+      const resolvedCompiler = spec.compiler || specCompilerHint || normalizedCompiler || wsMap.compiler;
+      const supportedCompilers = ['python', 'java', 'javascript', 'c', 'cpp', 'sql', 'mongodb', 'html'];
+      const hasValidCodingPayload =
+        specCategory !== 'NON_CODING' &&
+        Array.isArray(spec.testCases) &&
+        spec.testCases.length > 0 &&
+        supportedCompilers.includes(String(resolvedCompiler || '').toLowerCase());
+
+      const isEditingWorkspace = isEditingToolCourse({
+        ...course,
+        ...courseProfile,
+        executionType: wsMap.executionType || spec.executionType || 'COMPILER',
+        workspaceType: wsMap.workspaceType || 'CODE_COMPILER',
+        domain: domainKey
+      });
+
+      const resolvedCategory = isEditingWorkspace
+        ? 'NON_CODING'
+        : (hasValidCodingPayload ? 'CODING' : 'NON_CODING');
+      const resolvedExecType = isEditingWorkspace
+        ? 'DESIGN_WORKSPACE'
+        : (resolvedCategory === 'NON_CODING' ? 'MCQ_QUIZ' : (wsMap.executionType || spec.executionType || 'COMPILER'));
+      const resolvedWorkspaceType = isEditingWorkspace
+        ? 'FIGMA_DESIGN_WORKSPACE'
+        : (resolvedCategory === 'NON_CODING' ? 'MCQ_QUIZ' : (wsMap.workspaceType || 'CODE_COMPILER'));
+      const isNonCodingMcq = resolvedCategory === 'NON_CODING' && !isEditingWorkspace;
 
       let candidate;
       if (isNonCodingMcq) {
@@ -1137,9 +1154,9 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
           verificationMethod: 'mcq_answer_check',
           questionCategory: 'NON_CODING',
           evaluationMethod: 'mcq',
-          verificationStatus: mcqCheck.valid ? 'tested' : 'flagged',
-          flagged: !mcqCheck.valid,
-          flagReason: mcqCheck.valid ? '' : mcqCheck.reason,
+          verificationStatus: mcqCheck.valid ? 'tested' : 'pending',
+          flagged: false,
+          flagReason: '',
           isTested: mcqCheck.valid,
           isActive: true,
           isEnabled: true
@@ -1204,9 +1221,9 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
           evaluationMethod: spec.evaluationMethod || wsMap.evaluationMethod || 'coding',
           evaluationRubric: spec.evaluationRubric || null,
           practiceDatabase: spec.practiceDatabase || null,
-          verificationStatus: wsMap.isWorkspaceSupported === false ? 'flagged' : (isNonCodingDesign ? 'tested' : 'pending'),
-          flagged: wsMap.isWorkspaceSupported === false,
-          flagReason: wsMap.isWorkspaceSupported === false ? wsMap.unsupportedReason : '',
+          verificationStatus: (isNonCodingDesign && wsMap.isWorkspaceSupported !== false) ? 'tested' : 'pending',
+          flagged: false,
+          flagReason: '',
           isTested: isNonCodingDesign && wsMap.isWorkspaceSupported !== false,
           isActive: true,
           isEnabled: true

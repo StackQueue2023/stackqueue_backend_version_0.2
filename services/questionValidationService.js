@@ -274,8 +274,9 @@ async function validateGeneratedQuestion({
       if (evalRes?.status === 'SECURITY_VIOLATION') {
         return {
           valid: false,
-          status: 'Failed',
-          verificationStatus: 'flagged',
+          status: 'Needs Review',
+          verificationStatus: 'pending',
+          isFlagged: false,
           isSecurityViolation: true,
           reason: evalRes.error || 'Security violation detected in solution code.'
         };

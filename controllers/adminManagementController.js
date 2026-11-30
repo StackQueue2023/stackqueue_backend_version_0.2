@@ -152,20 +152,15 @@ async function processSyllabusForCourseOrInternship(courseOrInternship, type = '
         throw new Error('Could not parse any curriculum modules from the uploaded PDF. Please ensure the syllabus contains identifiable module sections or topic lists.');
       }
     } else {
-      const allTasksToInsert = [];
-      for (let i = 0; i < parsedModules.length; i++) {
-        const pMod = parsedModules[i];
+      const modulesToInsert = parsedModules.map((pMod, i) => {
         const modOrder = i + 1;
-
-        // Detect technology for this specific module
         const modTech = detectTechnology({
           topic: (pMod.topics && pMod.topics[0]) || pMod.title,
           moduleTitle: pMod.title,
           courseTitle: courseOrInternship.title,
           domainKey: domainSlug
         });
-
-        const mod = await Module.create({
+        return {
           courseId,
           domain: domainSlug,
           title: pMod.title,
@@ -175,8 +170,22 @@ async function processSyllabusForCourseOrInternship(courseOrInternship, type = '
           order: modOrder,
           isPublished: true,
           technology: modTech.name || courseOrInternship.title,
-          compiler: modTech.compilerId || 'javascript'
-        });
+          compiler: modTech.compilerId || 'javascript',
+          _modTech: modTech,
+          _pMod: pMod
+        };
+      });
+
+      const createdMods = await Module.insertMany(
+        modulesToInsert.map(({ _modTech, _pMod, ...doc }) => doc),
+        { ordered: true }
+      );
+
+      const allTasksToInsert = [];
+      for (let i = 0; i < createdMods.length; i++) {
+        const mod = createdMods[i];
+        const modTech = modulesToInsert[i]._modTech;
+        const pMod = modulesToInsert[i]._pMod;
 
         const generatedTasks = generateTasksForModule(pMod, domainSlug, tasksPerModule, parsedModules, courseOrInternship);
         for (let j = 0; j < generatedTasks.length; j++) {
@@ -205,12 +214,19 @@ async function processSyllabusForCourseOrInternship(courseOrInternship, type = '
             order: j + 1,
             isEnabled: true,
             isActive: true,
-            verificationStatus: 'pending',
-            isTested: false,
-            compiler: gTask.compiler || modTech.compilerId || 'javascript',
+            verificationStatus: gTask.verificationStatus || (gTask.isTested ? 'tested' : 'pending'),
+            isTested: Boolean(gTask.isTested),
+            flagged: Boolean(gTask.flagged),
+            flagReason: gTask.flagReason || '',
+            technology: gTask.technology || modTech.name || courseOrInternship.title,
+            compiler: gTask.compiler !== undefined ? gTask.compiler : (modTech.compilerId || 'javascript'),
+            executionType: gTask.executionType || 'COMPILER',
+            workspaceType: gTask.workspaceType || 'CODE_COMPILER',
             subtitle: gTask.subtitle || '',
             questionCategory: gTask.questionCategory || 'CODING',
             evaluationMethod: gTask.evaluationMethod || 'coding',
+            options: Array.isArray(gTask.options) ? gTask.options : [],
+            correctOption: gTask.correctOption || '',
             evaluationRubric: gTask.evaluationRubric || null,
             practiceDatabase: gTask.practiceDatabase || null,
             testCases: gTask.testCases || []

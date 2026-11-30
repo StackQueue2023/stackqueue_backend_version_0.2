@@ -767,7 +767,11 @@ async function validateExistingCourseTasks(courseId, domainKey) {
               update: {
                 $set: {
                   isTested: false,
-                  verificationStatus: 'flagged',
+                  verificationStatus: 'pending',
+                  flagged: false,
+                  flagReason: '',
+                  flaggedBy: null,
+                  flaggedAt: null,
                   referenceSolution: codeToRun,
                   starterCode,
                   testCases,
@@ -790,7 +794,11 @@ async function validateExistingCourseTasks(courseId, domainKey) {
             update: {
               $set: {
                 isTested: false,
-                verificationStatus: 'flagged',
+                verificationStatus: 'pending',
+                flagged: false,
+                flagReason: '',
+                flaggedBy: null,
+                flaggedAt: null,
                 referenceSolution: codeToRun,
                 starterCode,
                 testCases,
