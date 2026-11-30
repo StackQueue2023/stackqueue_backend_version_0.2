@@ -513,6 +513,8 @@ function isTableHeaderLine(line) {
   if (l.includes('s.no') && (l.includes('description') || l.includes('duration') || l.includes('topic'))) return true;
   if (/^(?:s\.?no\.?|sl\.?no\.?|serial no\.?|no\.?|#)\s*[\t\s|.-]*\s*(?:description|topic|module|title|subject)\s*[\t\s|.-]*\s*(?:duration|hours?|hrs?|time)?$/i.test(l)) return true;
   if (/^(?:python|java|cpp|c\+\+|react|web|node|data science)\s+syllabus$/i.test(l)) return true;
+  if (/\b(?:course\s*fees?|tuition\s*fees?|fee\s*structure|total\s*fees?|course\s*duration)\b/i.test(l)) return true;
+  if (/^(?:rs\.?|inr|₹|\$)\s*[\d,.\s\/-]+$/i.test(l)) return true;
   return false;
 }
 
@@ -555,8 +557,10 @@ function splitTextIntoModules(rawText, domainKey = 'general') {
   let cleaned = rawText
     .replace(/STACK\s+QUEUE[\s\S]*?(?:Salem(?:\s*-\s*\d+)?|636010|Tamil\s+Nadu(?:\s*\d+)?)/gi, '\n')
     .replace(/(?:First\s+Floor|Calicut|Sankari\s+Main\s+R(?:oa)?d|Kondalampatti|bus\s+stop\s+opp\.?|Salem\s*-\s*\d+|Kalikottai|Sandaipet|Tamil\s+Nadu|636010)/gi, ' ')
-    .replace(/Course\s+Fees\s*:\s*Rs\.?\s*[\d\s,]+(?:\/\s*-?)?/gi, ' ')
-    .replace(/Course\s+Duration\s*:\s*[\d+.\s]+(?:hours?|hrs?)/gi, ' ')
+    .replace(/Course\s+Fees?\s*(?::\s*)?(?:(?:Rs\.?|INR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
+    .replace(/(?:Tuition\s+Fees?|Total\s+Fees?|Fee\s+Structure)\s*(?::\s*)?(?:(?:Rs\.?|INR|₹|\$)\s*[\d\s,.]+(?:\/\s*-?)?)?/gi, ' ')
+    .replace(/(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:\/-)?/gi, ' ')
+    .replace(/Course\s+Duration\s*(?::\s*)?[\d+.\s]*(?:hours?|hrs?)?/gi, ' ')
     .replace(/(?:ADVANCE|CORE|FULL\s+STACK)?\s*(?:JAVA|PYTHON|REACT|WEB|NODE|ANGULAR|C\+\+|CPP|MONGODB|FULL\s+STACK\s+WEB\s+DEVELOPMENT)?\s*(?:\([^)]*\))?\s*SYLLABUS/gi, ' ')
     .replace(/S\.?No\.?\s*Description\s*Duration/gi, '\n')
     .replace(/Two\s+or\s+Three\s+projects\s+will\s+be\s+done[\s\S]*$/gi, '')
