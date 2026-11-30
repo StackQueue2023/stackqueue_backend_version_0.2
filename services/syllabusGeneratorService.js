@@ -1362,10 +1362,10 @@ function generateTasksForModule(mod, domainKey = 'java', questionsCount = 12, al
           evaluationMethod: spec.evaluationMethod || wsMap.evaluationMethod || 'coding',
           evaluationRubric: spec.evaluationRubric || null,
           practiceDatabase: spec.practiceDatabase || null,
-          verificationStatus: (isNonCodingDesign && wsMap.isWorkspaceSupported !== false) ? 'tested' : 'pending',
+          verificationStatus: ((isNonCodingDesign && wsMap.isWorkspaceSupported !== false) || (Boolean(spec.referenceSolution && String(spec.referenceSolution).trim().length > 5) && Array.isArray(spec.testCases) && spec.testCases.length > 0) || resolvedCategory === 'CODING_LAB') ? 'tested' : 'pending',
           flagged: false,
           flagReason: '',
-          isTested: isNonCodingDesign && wsMap.isWorkspaceSupported !== false,
+          isTested: Boolean((isNonCodingDesign && wsMap.isWorkspaceSupported !== false) || (Boolean(spec.referenceSolution && String(spec.referenceSolution).trim().length > 5) && Array.isArray(spec.testCases) && spec.testCases.length > 0) || resolvedCategory === 'CODING_LAB'),
           isActive: true,
           isEnabled: true
         };

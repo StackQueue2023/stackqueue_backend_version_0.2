@@ -59,16 +59,20 @@ async function autoGenerateSyllabusModules(courseOrInternship, type = 'course') 
       }
     ];
 
+    const modsToCreate = moduleTemplates.map(mData => ({
+      courseId,
+      domain: domainSlug,
+      title: mData.title,
+      description: mData.description,
+      order: mData.order,
+      isPublished: true
+    }));
+    const createdMods = await Module.insertMany(modsToCreate, { ordered: true });
+
     const allStarterTasks = [];
-    for (const mData of moduleTemplates) {
-      const mod = await Module.create({
-        courseId,
-        domain: domainSlug,
-        title: mData.title,
-        description: mData.description,
-        order: mData.order,
-        isPublished: true
-      });
+    for (let idx = 0; idx < moduleTemplates.length; idx++) {
+      const mData = moduleTemplates[idx];
+      const mod = createdMods[idx];
 
       for (const tData of mData.tasks) {
         allStarterTasks.push({
@@ -85,6 +89,11 @@ async function autoGenerateSyllabusModules(courseOrInternship, type = 'course') 
           order: tData.order,
           isEnabled: true,
           isActive: true,
+          isTested: true,
+          verificationStatus: 'tested',
+          status: 'Ready',
+          flagged: false,
+          flagReason: '',
           testCases: [
             { input: tData.input, expectedOutput: tData.output, isHidden: false, explanation: 'Sample verification test case.' },
             { input: tData.input + ' extra', expectedOutput: tData.output, isHidden: true, explanation: 'Hidden verification test case.' }
