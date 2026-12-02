@@ -260,28 +260,10 @@ function detectTechnology(param1 = '', param2 = '', param3 = '', param4 = '') {
     domainKey = param4 || '';
   }
 
-  // 1. Content-first priority: check specific technology from actual module/topic content
-  const contentText = `${topic} ${moduleTitle}`.trim().toLowerCase();
-  if (contentText) {
-    for (const def of TECHNOLOGY_DEFINITIONS) {
-      if (def.match.test(contentText)) {
-        return {
-          name: def.name,
-          technology: def.name,
-          language: def.language,
-          primaryLanguage: def.language,
-          compiler: def.compiler,
-          compilerId: def.compilerId,
-          evaluationMethod: def.evaluationMethod
-        };
-      }
-    }
-  }
-
   const combinedText = `${topic} ${moduleTitle} ${courseTitle} ${domainKey}`.toLowerCase();
   const dNorm = (domainKey || courseTitle || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
-  // Sort definitions to prioritize domain matching technologies first
+  // Sort definitions to prioritize course/domain matching technologies first
   const prioritizedDefs = [...TECHNOLOGY_DEFINITIONS].sort((a, b) => {
     const aMatch = (
       (dNorm.includes('selenium') && (a.name.includes('Selenium') || a.name.includes('TestNG') || a.name.includes('Cucumber'))) ||
@@ -303,6 +285,24 @@ function detectTechnology(param1 = '', param2 = '', param3 = '', param4 = '') {
     if (!aMatch && bMatch) return 1;
     return 0;
   });
+
+  // 1. Content-first priority (ordered by course/domain priority so "Functions & Decorators" in Python picks Python, not JS)
+  const contentText = `${topic} ${moduleTitle}`.trim().toLowerCase();
+  if (contentText) {
+    for (const def of prioritizedDefs) {
+      if (def.match.test(contentText)) {
+        return {
+          name: def.name,
+          technology: def.name,
+          language: def.language,
+          primaryLanguage: def.language,
+          compiler: def.compiler,
+          compilerId: def.compilerId,
+          evaluationMethod: def.evaluationMethod
+        };
+      }
+    }
+  }
 
   for (const def of prioritizedDefs) {
     if (def.match.test(combinedText)) {

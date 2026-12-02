@@ -1586,18 +1586,18 @@ exports.updateQuestion = async (req, res) => {
 
     if (validation.isValid) {
       doc.verificationStatus = 'tested';
+      doc.flagged = false;
       doc.isTested = true;
       doc.flagReason = '';
       doc.compilerError = null;
       doc.failedTestCases = [];
       doc.recoveredAt = new Date();
     } else {
-      doc.verificationStatus = 'flagged';
+      doc.verificationStatus = 'failed';
+      doc.flagged = false;
       doc.isTested = false;
-      doc.flagReason = validation.reason || 'Validation failed';
-      doc.compilerError = validation.compilerError || null;
+      doc.compilerError = validation.compilerError || validation.reason || 'Validation failed';
       doc.failedTestCases = validation.failedTestCases || [];
-      if (!doc.flaggedAt) doc.flaggedAt = new Date();
     }
 
     if (!Array.isArray(doc.auditHistory)) doc.auditHistory = [];
@@ -1730,18 +1730,18 @@ exports.revalidateQuestion = async (req, res) => {
 
     if (validation.isValid) {
       doc.verificationStatus = 'tested';
+      doc.flagged = false;
       doc.isTested = true;
       doc.flagReason = '';
       doc.compilerError = null;
       doc.failedTestCases = [];
       doc.recoveredAt = new Date();
     } else {
-      doc.verificationStatus = 'flagged';
+      doc.verificationStatus = 'failed';
+      doc.flagged = false;
       doc.isTested = false;
-      doc.flagReason = validation.reason || 'Validation failed';
-      doc.compilerError = validation.compilerError || null;
+      doc.compilerError = validation.compilerError || validation.reason || 'Validation failed';
       doc.failedTestCases = validation.failedTestCases || [];
-      if (!doc.flaggedAt) doc.flaggedAt = new Date();
     }
 
     if (!Array.isArray(doc.auditHistory)) doc.auditHistory = [];
@@ -1802,11 +1802,11 @@ exports.recoverQuestion = async (req, res) => {
     doc.lastValidatedAt = new Date();
 
     if (!validation.isValid) {
-      // Do not allow marking as tested if validation fails!
-      doc.verificationStatus = 'flagged';
+      // Do not allow marking as tested if validation fails; never auto-flag!
+      doc.verificationStatus = 'failed';
+      doc.flagged = false;
       doc.isTested = false;
-      doc.flagReason = validation.reason || 'Recovery failed validation.';
-      doc.compilerError = validation.compilerError || null;
+      doc.compilerError = validation.compilerError || validation.reason || 'Recovery failed validation.';
       doc.failedTestCases = validation.failedTestCases || [];
 
       if (!Array.isArray(doc.auditHistory)) doc.auditHistory = [];
@@ -1816,8 +1816,8 @@ exports.recoverQuestion = async (req, res) => {
         performedByName: req.user?.name || req.user?.email || 'Admin',
         timestamp: new Date(),
         reason: `Recovery attempted but validation failed: ${validation.reason}`,
-        previousStatus: 'flagged',
-        newStatus: 'flagged',
+        previousStatus: doc.verificationStatus,
+        newStatus: 'failed',
         details: validation
       });
 

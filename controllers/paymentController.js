@@ -10,6 +10,7 @@ const Batch = require('../models/Batch');
 const College = require('../models/College');
 const CollegeTrainingEnrollment = require('../models/CollegeTrainingEnrollment');
 const Internship = require('../models/Internship');
+const InternshipStudent = require('../models/InternshipStudent');
 const Project = require('../models/Project');
 const ProjectAssignment = require('../models/ProjectAssignment');
 
@@ -42,6 +43,8 @@ exports.getCommandCenterAnalytics = async (req, res) => {
       collegeEnrollments,
       collegeProfiles,
       internships,
+      internshipStudents,
+      internshipUsers,
       projects,
       projectAssignments
     ] = await Promise.all([
@@ -52,6 +55,8 @@ exports.getCommandCenterAnalytics = async (req, res) => {
       CollegeTrainingEnrollment.find({ status: { $ne: 'CANCELLED' } }).select('studentId courseId collegeTrainingBatchId status').lean(),
       StudentProfile.find({ studentType: 'COLLEGE_TRAINING' }).select('userId collegeId batchId').lean(),
       Internship.find({ isActive: { $ne: false } }).select('title isActive').lean(),
+      InternshipStudent.find({ status: { $nin: ['Dropped', 'Cancelled'] } }).select('userId courseName status').lean(),
+      User.find({ studentType: 'INTERNSHIP', isActive: { $ne: false } }).select('_id').lean(),
       Project.find({ isActive: { $ne: false } }).select('title isActive').lean(),
       ProjectAssignment.find().select('studentId projectId status').lean()
     ]);
@@ -142,21 +147,44 @@ exports.getCommandCenterAnalytics = async (req, res) => {
     };
 
     // ─── C. INTERNSHIPS ─────────────────────────────────────────────
+    const internshipStudentIds = new Set();
+    const internshipCourseCounts = {};
+    (internshipStudents || []).forEach(s => {
+      if (s.userId) internshipStudentIds.add(s.userId.toString());
+      else if (s._id) internshipStudentIds.add(s._id.toString());
+      if (s.courseName) {
+        internshipCourseCounts[s.courseName] = (internshipCourseCounts[s.courseName] || 0) + 1;
+      }
+    });
+    (internshipUsers || []).forEach(u => {
+      if (u._id) internshipStudentIds.add(u._id.toString());
+    });
+
+    let popularInternship = internships[0]?.title || 'Standard Track';
+    let maxInternshipCount = 0;
+    for (const [cName, count] of Object.entries(internshipCourseCounts)) {
+      if (count > maxInternshipCount) {
+        maxInternshipCount = count;
+        popularInternship = cName;
+      }
+    }
+    const completedInternships = (internshipStudents || []).filter(s => s.status === 'Completed').length;
+
     summary['Internships'] = {
       category: 'Internships',
       totalPrograms: internships.length,
       activePrograms: internships.filter(i => i.isActive !== false).length,
-      totalEnrolled: 0,
-      completedPrograms: 0,
-      mostPopularProgram: internships[0]?.title || 'Standard Track',
-      mostPopularEnrollments: 0,
+      totalEnrolled: internshipStudentIds.size,
+      completedPrograms: completedInternships,
+      mostPopularProgram: popularInternship,
+      mostPopularEnrollments: maxInternshipCount,
       enrollmentTrend: [
         { month: 'May', count: 0 },
         { month: 'Jun', count: 0 },
         { month: 'Jul', count: 0 },
         { month: 'Aug', count: 0 },
         { month: 'Sep', count: 0 },
-        { month: 'Oct', count: 0 }
+        { month: 'Oct', count: internshipStudentIds.size }
       ]
     };
 
