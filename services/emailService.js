@@ -363,6 +363,105 @@ exports.sendCourseEnrollmentCredentialsEmail = async ({
   }
 };
 
+exports.sendEnquiryNotificationToAdmin = async ({ name, email, phone, subject, enquiryType, itemTitle, domainName, message, sourcePage }) => {
+  const user = process.env.SMTP_USER || 'stackqueue2023@gmail.com';
+  const pass = process.env.SMTP_PASS || '';
+  const adminEmail = process.env.ADMIN_EMAIL || 'jeevaaravinth2001@gmail.com';
+
+  if (!pass) {
+    console.warn('[Enquiry Admin Email] SMTP_PASS not configured; skipping email notification.');
+    return null;
+  }
+
+  const mailSubject = `[${enquiryType || 'Student Enquiry'}] ${itemTitle ? `${itemTitle} — ` : ''}${name}`;
+  const html = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background: #ffffff;">
+      ${getEmailHeaderHtml('New Student Enquiry Received')}
+      <div style="padding: 28px 24px; color: #1e293b;">
+        <p style="margin: 0 0 16px; font-size: 14px; color: #475569;">
+          A student has submitted a new enquiry on <strong>${APP_NAME}</strong>${sourcePage ? ` (${sourcePage})` : ''}:
+        </p>
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; font-size: 14px; line-height: 1.7;">
+          <div><strong>📌 Category / Action:</strong> ${enquiryType || 'General Enquiry'}</div>
+          ${itemTitle ? `<div><strong>🎯 Selected Course / Internship / Project:</strong> ${itemTitle}</div>` : ''}
+          ${domainName ? `<div><strong>🏷️ Domain:</strong> ${domainName}</div>` : ''}
+          <div><strong>👤 Name:</strong> ${name}</div>
+          <div><strong>📧 Email:</strong> <a href="mailto:${email}" style="color: #7c3aed;">${email}</a></div>
+          <div><strong>📞 Phone:</strong> ${phone || 'Not provided'}</div>
+          <div><strong>📚 Subject:</strong> ${subject}</div>
+          <div><strong>🕒 Submitted At:</strong> ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</div>
+        </div>
+        <div style="margin-top: 16px; background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 12px; padding: 16px;">
+          <div style="font-size: 12px; font-weight: 700; color: #6b21a8; text-transform: uppercase; margin-bottom: 6px;">Student Message</div>
+          <div style="font-size: 14px; color: #1e293b; white-space: pre-wrap;">${message}</div>
+        </div>
+      </div>
+      ${getEmailFooterHtml()}
+    </div>
+  `;
+
+  try {
+    const info = await transporter.sendMail({
+      from: { name: `${APP_NAME} Enquiries`, address: user },
+      to: adminEmail,
+      replyTo: email,
+      subject: mailSubject,
+      html
+    });
+    console.log(`[Enquiry Admin Email] Sent alert to ${adminEmail} for enquiry from ${email}`);
+    return info;
+  } catch (error) {
+    console.error(`[Enquiry Admin Email Error]:`, error.message);
+    return null;
+  }
+};
+
+exports.sendEnquiryReplyToStudent = async ({ toEmail, studentName, subject, originalMessage, adminReply }) => {
+  const user = process.env.SMTP_USER || 'stackqueue2023@gmail.com';
+  const pass = process.env.SMTP_PASS || '';
+
+  if (!pass || !toEmail) {
+    console.warn('[Enquiry Student Reply] Missing SMTP_PASS or recipient email.');
+    return false;
+  }
+
+  const mailSubject = `Re: ${subject || 'Your STACK QUEUE Enquiry'}`;
+  const html = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background: #ffffff;">
+      ${getEmailHeaderHtml('Response to Your Enquiry')}
+      <div style="padding: 28px 24px; color: #1e293b;">
+        <p style="margin: 0 0 14px; font-size: 15px;">Hello <strong>${studentName || 'Student'}</strong>,</p>
+        <p style="margin: 0 0 16px; font-size: 14px; color: #475569;">
+          Thank you for contacting <strong>${APP_NAME}</strong>. Here is the response from our admissions &amp; academic team:
+        </p>
+        <div style="background: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 12px; padding: 16px; font-size: 14px; color: #1e293b; white-space: pre-wrap; line-height: 1.6;">
+          ${adminReply}
+        </div>
+        ${originalMessage ? `
+        <div style="margin-top: 18px; padding-top: 14px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
+          <strong>Your original enquiry:</strong><br/>
+          <span style="white-space: pre-wrap;">${originalMessage}</span>
+        </div>` : ''}
+      </div>
+      ${getEmailFooterHtml()}
+    </div>
+  `;
+
+  try {
+    await transporter.sendMail({
+      from: { name: APP_NAME, address: user },
+      to: toEmail.trim().toLowerCase(),
+      subject: mailSubject,
+      html
+    });
+    console.log(`[Enquiry Student Reply] Sent email reply to ${toEmail}`);
+    return true;
+  } catch (error) {
+    console.error(`[Enquiry Student Reply Error]:`, error.message);
+    return false;
+  }
+};
+
 exports.verifySMTPConnection = () => {
   return new Promise((resolve) => {
     transporter.verify((err, success) => {

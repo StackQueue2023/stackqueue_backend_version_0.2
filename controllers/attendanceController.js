@@ -26,13 +26,25 @@ exports.getTutorStudentsAttendance = async (req, res) => {
 
     let studentUsers = studentProfiles.map(sp => sp.userId).filter(Boolean);
 
+    // Build student -> courseId map from StudentProfile and assigned Batches
+    const studentCourseMap = new Map();
+    studentProfiles.forEach(sp => {
+      if (sp.userId?._id && sp.enrolledCourseId) {
+        studentCourseMap.set(sp.userId._id.toString(), sp.enrolledCourseId.toString());
+      }
+    });
+
     // Also include students from batches assigned to this tutor
     const assignedBatches = await Batch.find({ trainerId: tutorId }).populate('studentIds', 'name email role studentId');
     const existingIds = new Set(studentUsers.map(s => s._id.toString()));
     assignedBatches.forEach(b => {
       (b.studentIds || []).forEach(st => {
-        if (!existingIds.has(st._id.toString())) {
-          existingIds.add(st._id.toString());
+        const sid = st._id.toString();
+        if (!studentCourseMap.has(sid) && b.courseId) {
+          studentCourseMap.set(sid, b.courseId.toString());
+        }
+        if (!existingIds.has(sid)) {
+          existingIds.add(sid);
           studentUsers.push(st);
         }
       });
@@ -48,7 +60,12 @@ exports.getTutorStudentsAttendance = async (req, res) => {
 
     const attendanceMap = new Map();
     attendanceRecords.forEach(rec => {
-      attendanceMap.set(rec.studentId.toString(), rec.status);
+      const sid = rec.studentId.toString();
+      const targetCid = studentCourseMap.get(sid) || '';
+      const recCid = rec.courseId ? rec.courseId.toString() : '';
+      if (!attendanceMap.has(sid) || (targetCid && recCid === targetCid)) {
+        attendanceMap.set(sid, rec.status);
+      }
     });
 
     // Fetch approved leaves for target date
@@ -81,6 +98,7 @@ exports.getTutorStudentsAttendance = async (req, res) => {
         department: st.department || 'Computer Science',
         year: st.year || '3rd Year',
         batch: st.batch || 'JFS-2026-A',
+        courseId: studentCourseMap.get(stIdStr) || null,
         attendanceDate: targetDate,
         status
       };
@@ -126,13 +144,24 @@ exports.markStudentAttendance = async (req, res) => {
 
     const results = [];
     for (const item of records) {
+      let resolvedCourseId = item.courseId || null;
+      if (!resolvedCourseId && item.batchId) {
+        const bDoc = await Batch.findById(item.batchId).select('courseId').lean();
+        if (bDoc?.courseId) resolvedCourseId = bDoc.courseId;
+      }
+      if (!resolvedCourseId) {
+        const spDoc = await StudentProfile.findOne({ userId: item.studentId }).select('enrolledCourseId').lean();
+        if (spDoc?.enrolledCourseId) resolvedCourseId = spDoc.enrolledCourseId;
+      }
+
       const updated = await StudentAttendance.findOneAndUpdate(
-        { date, studentId: item.studentId },
+        { date, studentId: item.studentId, courseId: resolvedCourseId || null },
         {
           date,
           studentId: item.studentId,
           tutorId,
           batchId: item.batchId || null,
+          courseId: resolvedCourseId || null,
           status: item.status || 'Present',
           markedBy: tutorId
         },

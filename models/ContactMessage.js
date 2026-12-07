@@ -22,6 +22,21 @@ const contactMessageSchema = new mongoose.Schema({
     required: [true, 'Subject is required'],
     trim: true
   },
+  enquiryType: {
+    type: String,
+    default: 'General Enquiry',
+    trim: true
+  },
+  itemTitle: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  domainName: {
+    type: String,
+    default: '',
+    trim: true
+  },
   message: {
     type: String,
     required: [true, 'Message content is required']

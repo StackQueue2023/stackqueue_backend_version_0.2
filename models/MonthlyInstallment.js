@@ -90,7 +90,7 @@ const monthlyInstallmentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['Paid', 'Partially Paid', 'Pending', 'Unpaid'],
+    enum: ['Paid', 'Partially Paid', 'Pending', 'Unpaid', 'Stopped'],
     default: 'Pending',
     index: true
   },

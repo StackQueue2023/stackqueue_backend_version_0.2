@@ -16,6 +16,12 @@ const studentAttendanceSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Batch'
   },
+  courseId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Course',
+    index: true,
+    default: null
+  },
   date: {
     type: String, // YYYY-MM-DD
     required: true,
@@ -32,6 +38,6 @@ const studentAttendanceSchema = new mongoose.Schema({
   }
 }, { timestamps: true });
 
-studentAttendanceSchema.index({ date: 1, studentId: 1 }, { unique: true });
+studentAttendanceSchema.index({ date: 1, studentId: 1, courseId: 1 }, { unique: true });
 
 module.exports = mongoose.model('StudentAttendance', studentAttendanceSchema);

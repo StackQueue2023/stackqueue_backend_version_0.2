@@ -191,8 +191,20 @@ const feePlanSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['Active', 'Completed', 'Paused', 'Cancelled'],
+    enum: ['Active', 'Completed', 'Discontinued', 'Paused', 'Cancelled'],
     default: 'Active',
+    index: true
+  },
+  courseStatus: {
+    type: String,
+    enum: ['Active', 'Course Completed', 'Course Discontinued'],
+    default: 'Active',
+    index: true
+  },
+  paymentStatus: {
+    type: String,
+    enum: ['Paid', 'Partially Paid', 'Pending'],
+    default: 'Pending',
     index: true
   },
   isDummy: {

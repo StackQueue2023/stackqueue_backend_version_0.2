@@ -18,7 +18,7 @@ async function buildDatabaseStudentAnalytics() {
   // 1. Fetch live records from database
   const [profiles, collegeEnrollments, allCourses, allColleges, allBatches] = await Promise.all([
     StudentProfile.find()
-      .select('userId studentId studentType collegeId batchId enrolledCourseId domain previousCourses department createdAt')
+      .select('userId studentId studentType collegeId batchId enrolledCourseId domain previousCourses department enrollmentStatus createdAt')
       .populate('userId', 'name email username studentId isActive role studentType createdAt')
       .populate('enrolledCourseId', 'title category slug level')
       .populate('collegeId', 'name code city')
@@ -77,6 +77,7 @@ async function buildDatabaseStudentAnalytics() {
         email: p.userId.email || 'N/A',
         username: p.userId.username || '',
         isActive: p.userId.isActive !== false,
+        enrollmentStatus: p.enrollmentStatus || 'Active',
         studentType: resolvedStudentType,
         college: p.collegeId ? { id: p.collegeId._id, name: p.collegeId.name, code: p.collegeId.code } : null,
         batch: p.batchId ? { id: p.batchId._id, name: p.batchId.name, code: p.batchId.code } : null,
@@ -451,13 +452,16 @@ exports.getCourseAnalytics = async (req, res) => {
 
     const FeePlan = require('../models/FeePlan');
     const PaymentTransaction = require('../models/PaymentTransaction');
+    const Module = require('../models/Module');
+    const StudentModuleStatus = require('../models/StudentModuleStatus');
 
-    // 1. Fetch live courses, fee plans, verified transactions, and LMS batches
-    const [allCourses, feePlans, verifiedTxns, lmsBatches] = await Promise.all([
+    // 1. Fetch live courses, fee plans, verified transactions, LMS batches, and course modules
+    const [allCourses, feePlans, verifiedTxns, lmsBatches, allModules] = await Promise.all([
       Course.find({ isActive: { $ne: false } }).select('title category domain slug level').lean(),
       FeePlan.find({ category: 'Courses' }).lean(),
       PaymentTransaction.find({ category: 'Courses', status: 'Verified' }).lean(),
-      Batch.find({ batchType: 'LMS', collegeId: null }).populate('studentIds', 'studentId name email').lean()
+      Batch.find({ batchType: 'LMS', collegeId: null }).populate('studentIds', 'studentId name email').lean(),
+      Module.find({ isArchived: { $ne: true } }).select('_id courseId domain').lean()
     ]);
 
     // 2. Filter students if courseId provided
@@ -466,8 +470,7 @@ exports.getCourseAnalytics = async (req, res) => {
     let filteredStudents = analytics.students.filter(
       s =>
         s.studentType !== 'INTERNSHIP' &&
-        (s.studentType === 'LMS' || s.studentType === 'BOTH' || (s.courses && s.courses.some(c => c.type === 'LMS'))) &&
-        s.isActive !== false
+        (s.studentType === 'LMS' || s.studentType === 'BOTH' || (s.courses && s.courses.some(c => c.type === 'LMS')))
     );
     if (courseId) {
       filteredStudents = filteredStudents.filter(s =>
@@ -493,13 +496,47 @@ exports.getCourseAnalytics = async (req, res) => {
       return lmsUserIdSet.has(uid);
     });
 
-    // Deduplicate FeePlans by studentCode (or studentId) for LMS students
+    // Build course -> moduleIds map and fetch completed StudentModuleStatus records for LMS students
+    const courseModulesMap = new Map();
+    const domainModulesMap = new Map();
+    allModules.forEach(m => {
+      const mId = m._id.toString();
+      if (m.courseId) {
+        const cKey = m.courseId.toString();
+        if (!courseModulesMap.has(cKey)) courseModulesMap.set(cKey, new Set());
+        courseModulesMap.get(cKey).add(mId);
+      }
+      if (m.domain) {
+        const dKey = m.domain.trim().toLowerCase();
+        if (!domainModulesMap.has(dKey)) domainModulesMap.set(dKey, new Set());
+        domainModulesMap.get(dKey).add(mId);
+      }
+    });
+
+    const lmsUserObjectIds = filteredStudents.map(s => s.userId).filter(Boolean);
+    const completedModuleStatuses = lmsUserObjectIds.length > 0
+      ? await StudentModuleStatus.find({ studentId: { $in: lmsUserObjectIds }, status: 'completed' })
+          .select('studentId moduleId courseId')
+          .lean()
+      : [];
+
+    const completedModulesByStudent = new Map();
+    completedModuleStatuses.forEach(st => {
+      const uid = st.studentId ? st.studentId.toString() : '';
+      if (!uid || !st.moduleId) return;
+      if (!completedModulesByStudent.has(uid)) completedModulesByStudent.set(uid, new Set());
+      completedModulesByStudent.get(uid).add(st.moduleId.toString());
+    });
+
+    // Deduplicate FeePlans by (studentCode/studentId + programName/courseId) so students who switched courses keep each course's plan separate
     const uniquePlansMap = new Map();
     lmsFeePlans.forEach(f => {
       const code = (f.studentCode || (f.studentId ? f.studentId.toString() : '')).trim().toUpperCase();
+      const progKey = (f.courseId ? f.courseId.toString() : (f.programName || f.domain || '')).trim().toLowerCase();
       if (!code) return;
-      if (!uniquePlansMap.has(code) || (f.totalPaid > 0 && !uniquePlansMap.get(code).totalPaid)) {
-        uniquePlansMap.set(code, f);
+      const compositeKey = `${code}::${progKey}`;
+      if (!uniquePlansMap.has(compositeKey) || (f.totalPaid > 0 && !uniquePlansMap.get(compositeKey).totalPaid)) {
+        uniquePlansMap.set(compositeKey, f);
       }
     });
 
@@ -545,7 +582,9 @@ exports.getCourseAnalytics = async (req, res) => {
       if (matchedCId && coursePerformanceMap.has(matchedCId)) {
         const rec = coursePerformanceMap.get(matchedCId);
         rec.enrolled += 1;
-        const isCompleted = stu.courses?.some(c => c.status === 'COMPLETED');
+        const isCompleted = primaryCourse
+          ? primaryCourse.status === 'COMPLETED'
+          : (!stu.courses?.some(c => c.status === 'ACTIVE') && stu.courses?.some(c => c.status === 'COMPLETED'));
         if (isCompleted) {
           rec.completed += 1;
         } else {
@@ -635,25 +674,48 @@ exports.getCourseAnalytics = async (req, res) => {
       status: 'Active Program'
     };
 
-    // 7. Construct detailed studentRows
+    // 7. Construct detailed studentRows (single source of truth for active LMS enrollments & fees)
     const studentRows = filteredStudents.map(s => {
-      const matchingPlan = uniquePlansMap.get(s.permanentStudentId?.toUpperCase()) ||
-        Array.from(uniquePlansMap.values()).find(f =>
-          (f.studentId && s.userId && f.studentId.toString() === s.userId.toString()) ||
-          (f.studentName && s.name && f.studentName.toLowerCase() === s.name.toLowerCase())
-        );
+      const primaryCourse = s.courses?.[0];
+      const activeCourseIdStr = primaryCourse?.courseId?.toString() || '';
+      const activeCourseTitleLower = (primaryCourse?.courseTitle || '').trim().toLowerCase();
+      const sCodeUpper = (s.permanentStudentId || '').trim().toUpperCase();
 
-      let courseTitle = s.courses?.[0]?.courseTitle || matchingPlan?.programName;
+      const studentPlans = Array.from(uniquePlansMap.values()).filter(f =>
+        (sCodeUpper && (f.studentCode || '').trim().toUpperCase() === sCodeUpper) ||
+        (f.studentId && s.userId && f.studentId.toString() === s.userId.toString()) ||
+        (f.studentName && s.name && f.studentName.toLowerCase() === s.name.toLowerCase())
+      );
+
+      // Prefer the FeePlan matching the student's current active course
+      const matchingPlan = studentPlans.find(f =>
+        (activeCourseIdStr && f.courseId && f.courseId.toString() === activeCourseIdStr) ||
+        (activeCourseTitleLower && (f.programName || '').trim().toLowerCase() === activeCourseTitleLower)
+      ) || studentPlans[studentPlans.length - 1] || null;
+
+      let courseTitle = primaryCourse?.courseTitle || matchingPlan?.programName;
       const matchedCourse = allCourses.find(c =>
-        c._id.toString() === s.courses?.[0]?.courseId?.toString() ||
+        c._id.toString() === activeCourseIdStr ||
         c.title.toLowerCase() === (courseTitle || '').toLowerCase()
       );
       courseTitle = matchedCourse?.title || courseTitle || 'JAVA';
       const dName = courseTitle;
       const sAgreed = matchingPlan ? matchingPlan.totalAgreedFee : (dName.toLowerCase().includes('python') ? 11999 : 24000);
       
-      // Calculate verified collections strictly for this LMS student
-      const studentTxns = lmsVerifiedTxns.filter(t => t.studentId?.toString() === s.userId?.toString());
+      // Calculate verified collections strictly for this LMS student's active course / matched FeePlan
+      const studentTxns = lmsVerifiedTxns.filter(t => {
+        if (t.studentId?.toString() !== s.userId?.toString()) return false;
+        if (matchingPlan && t.feePlanId) {
+          return t.feePlanId.toString() === matchingPlan._id.toString();
+        }
+        if (activeCourseIdStr && t.courseId) {
+          return t.courseId.toString() === activeCourseIdStr;
+        }
+        if (activeCourseTitleLower && t.programName) {
+          return t.programName.trim().toLowerCase() === activeCourseTitleLower;
+        }
+        return true;
+      });
       const sCollected = studentTxns.reduce((sum, t) => sum + (t.amount || 0), 0);
       const sPending = Math.max(0, sAgreed - sCollected);
       const pStatus = sPending === 0 ? 'Paid' : sCollected > 0 ? 'Partial' : 'Pending';
@@ -661,6 +723,28 @@ exports.getCourseAnalytics = async (req, res) => {
       const isBatch = Boolean(s.batch && s.batch.name);
       const batchName = isBatch ? s.batch.name : 'Individual Assignment';
       const assignmentType = isBatch ? 'Batch Cohort' : 'Individual Assignment';
+      const isRowCompleted = primaryCourse
+        ? primaryCourse.status === 'COMPLETED'
+        : (!s.courses?.some(c => c.status === 'ACTIVE') && s.courses?.some(c => c.status === 'COMPLETED'));
+
+      // Real module-completion progress (0% for new students; fills to 100% as course modules are completed)
+      const courseDomainKey = (matchedCourse?.domain || matchedCourse?.slug || dName || '').trim().toLowerCase();
+      const courseModuleSet = (activeCourseIdStr && courseModulesMap.get(activeCourseIdStr)) ||
+        (courseDomainKey && domainModulesMap.get(courseDomainKey)) ||
+        new Set();
+      const studentCompletedSet = completedModulesByStudent.get(s.userId?.toString() || '') || new Set();
+      let completedModuleCount = 0;
+      courseModuleSet.forEach(mId => {
+        if (studentCompletedSet.has(mId)) completedModuleCount += 1;
+      });
+      const allCourseModulesCompleted = courseModuleSet.size > 0 && completedModuleCount >= courseModuleSet.size;
+      const isDiscontinued = s.isActive === false || s.enrollmentStatus === 'Discontinued';
+      const isStudentCompleted = !isDiscontinued && (allCourseModulesCompleted || isRowCompleted || s.enrollmentStatus === 'Completed');
+      const resolvedRowStatus = isDiscontinued ? 'Discontinued' : (isStudentCompleted ? 'Completed' : 'Active');
+
+      const realProgressPercentage = courseModuleSet.size > 0
+        ? Math.min(100, Math.round((completedModuleCount / courseModuleSet.size) * 100))
+        : (isStudentCompleted ? 100 : 0);
 
       return {
         id: s.userId || s._id,
@@ -668,20 +752,61 @@ exports.getCourseAnalytics = async (req, res) => {
         studentName: s.name,
         studentId: s.permanentStudentId || 'STU',
         email: s.email,
-        courseTitle: s.courses?.[0]?.courseTitle || matchingPlan?.programName || dName,
-        courseId: s.courses?.[0]?.courseId?.toString() || '',
+        courseTitle: primaryCourse?.courseTitle || matchingPlan?.programName || dName,
+        courseId: activeCourseIdStr,
         domain: dName,
         college: 'Stack Queue Institute',
         batchName,
         assignmentType,
-        status: s.courses?.some(c => c.status === 'COMPLETED') ? 'Completed' : 'Active',
+        status: resolvedRowStatus,
         paymentStatus: pStatus,
         totalFee: sAgreed,
         collectedFee: sCollected,
         pendingFee: sPending,
-        progressPercentage: s.courses?.[0]?.progressPercentage || (dName === 'Python' ? 25 : 65)
+        progressPercentage: realProgressPercentage
       };
     });
+
+    // Synchronize coursePerformanceMap financial & completion totals directly from active studentRows
+    // so Course Analytics, Completion Rate, and Payment Analytics match to the exact rupee and student
+    coursePerformanceMap.forEach(rec => {
+      rec.totalFees = 0;
+      rec.collected = 0;
+      rec.active = 0;
+      rec.completed = 0;
+      rec.pending = 0;
+    });
+    studentRows.forEach(sr => {
+      let matchedCId = sr.courseId && coursePerformanceMap.has(sr.courseId) ? sr.courseId : null;
+      if (!matchedCId) {
+        const found = allCourses.find(c => c.title.toLowerCase() === (sr.courseTitle || '').toLowerCase());
+        if (found) matchedCId = found._id.toString();
+      }
+      if (matchedCId && coursePerformanceMap.has(matchedCId)) {
+        const rec = coursePerformanceMap.get(matchedCId);
+        rec.totalFees += (sr.totalFee || 0);
+        rec.collected += (sr.collectedFee || 0);
+        if (sr.status === 'Completed') rec.completed += 1;
+        else if (sr.status === 'Active') rec.active += 1;
+      }
+    });
+
+    grandTotalFees = 0;
+    grandCollected = 0;
+    grandPending = 0;
+    grandActive = 0;
+    grandCompleted = 0;
+    coursePerformanceMap.forEach(rec => {
+      rec.pending = Math.max(0, rec.enrolled - rec.completed);
+      rec.completionRate = rec.enrolled > 0 ? Math.round((rec.completed / rec.enrolled) * 100) : 0;
+      rec.pendingReceivables = Math.max(0, rec.totalFees - rec.collected);
+      grandTotalFees += rec.totalFees;
+      grandCollected += rec.collected;
+      grandPending += rec.pendingReceivables;
+      grandActive += rec.active;
+      grandCompleted += rec.completed;
+    });
+    const grandDiscontinued = studentRows.filter(s => s.status === 'Discontinued').length;
 
     // 8. Financial Comparison Array for 3-Bar Chart
     const domainComparison = activeDomains.map(d => ({
@@ -697,7 +822,8 @@ exports.getCourseAnalytics = async (req, res) => {
     // Status distributions
     const statusDistribution = [
       { name: 'Active Learning', count: grandActive, color: '#8B2BE2' },
-      { name: 'Curriculum Completed', count: grandCompleted, color: '#10B981' }
+      { name: 'Curriculum Completed', count: grandCompleted, color: '#10B981' },
+      ...(grandDiscontinued > 0 ? [{ name: 'Discontinued', count: grandDiscontinued, color: '#F43F5E' }] : [])
     ];
 
     const paymentStatusDistribution = [
@@ -733,9 +859,10 @@ exports.getCourseAnalytics = async (req, res) => {
         };
       });
 
-      // Individual assignments: students enrolled in course c without an LMS batch (or not part of courseBatches)
+      // Individual assignments: students whose active primary course is c without an LMS batch (or not part of courseBatches)
       const individualStudents = filteredStudents.filter(s =>
-        s.courses.some(crs => crs.courseId.toString() === cId && crs.type === 'LMS') &&
+        s.courses?.[0]?.courseId?.toString() === cId &&
+        s.courses?.[0]?.type === 'LMS' &&
         (!s.batch || !courseBatches.some(b => b._id.toString() === s.batch?.id?.toString()))
       );
 

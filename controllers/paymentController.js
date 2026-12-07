@@ -593,6 +593,9 @@ exports.recordPayment = async (req, res) => {
   try {
     const {
       installmentId,
+      feePlanId,
+      courseId,
+      programName,
       studentId,
       amount,
       paymentMethod = 'UPI',
@@ -607,6 +610,14 @@ exports.recordPayment = async (req, res) => {
 
     if (installmentId) {
       installment = await MonthlyInstallment.findById(installmentId);
+    } else if (feePlanId) {
+      installment = await MonthlyInstallment.findOne({
+        feePlanId,
+        status: { $in: ['Pending', 'Partially Paid', 'Unpaid'] }
+      }).sort({ installmentNumber: 1 });
+      if (!installment) {
+        installment = await MonthlyInstallment.findOne({ feePlanId }).sort({ installmentNumber: -1 });
+      }
     } else if (studentId) {
       // Find user
       let user = null;
@@ -618,16 +629,31 @@ exports.recordPayment = async (req, res) => {
       }
 
       if (user) {
+        // Scope installment lookup strictly to the requested course/domain (or active enrolled course)
+        let targetFeePlan = null;
+        if (courseId) {
+          targetFeePlan = await FeePlan.findOne({ studentId: user._id, courseId }).sort({ createdAt: -1 });
+        } else if (programName) {
+          targetFeePlan = await FeePlan.findOne({
+            studentId: user._id,
+            programName: new RegExp(`^${String(programName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
+          }).sort({ createdAt: -1 });
+        } else {
+          const sp = await StudentProfile.findOne({ userId: user._id }).select('enrolledCourseId').lean();
+          if (sp?.enrolledCourseId) {
+            targetFeePlan = await FeePlan.findOne({ studentId: user._id, courseId: sp.enrolledCourseId }).sort({ createdAt: -1 });
+          }
+        }
+
+        const instQuery = targetFeePlan ? { feePlanId: targetFeePlan._id } : { studentId: user._id };
         installment = await MonthlyInstallment.findOne({
-          studentId: user._id,
+          ...instQuery,
           status: { $in: ['Pending', 'Partially Paid', 'Unpaid'] }
         }).sort({ installmentNumber: 1 });
 
-        // If no pending installment exists, look for any latest installment
+        // If no pending installment exists, look for any latest installment in that scope
         if (!installment) {
-          installment = await MonthlyInstallment.findOne({
-            studentId: user._id
-          }).sort({ installmentNumber: -1 });
+          installment = await MonthlyInstallment.findOne(instQuery).sort({ installmentNumber: -1 });
         }
       }
     }
@@ -639,6 +665,13 @@ exports.recordPayment = async (req, res) => {
     const feePlan = await FeePlan.findById(installment.feePlanId);
     if (!feePlan) {
       return res.status(404).json({ success: false, message: 'Fee plan record not found' });
+    }
+
+    if (feePlan.courseStatus === 'Course Completed' || feePlan.courseStatus === 'Course Discontinued' || feePlan.status === 'Discontinued') {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot collect installment: enrollment for "${feePlan.programName}" is marked as ${feePlan.courseStatus || feePlan.status}.`
+      });
     }
 
     const userRole = req.user?.role || 'admin';
@@ -691,19 +724,38 @@ exports.recordPayment = async (req, res) => {
       installment.lateFeePaid = 0;
 
       const remainingP = Math.max(0, installment.principalAmount - installment.principalPaid);
+      // Recompute total verified paid strictly for THIS course's FeePlan (never mix courses)
+      const planVerifiedTxns = await PaymentTransaction.find({ feePlanId: feePlan._id, status: 'Verified' }).select('amount').lean();
+      const planTotalPaid = planVerifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      const planRemaining = Math.max(0, (feePlan.totalAgreedFee || 0) - planTotalPaid);
+      feePlan.totalPaid = planTotalPaid;
+      feePlan.remainingBalance = planRemaining;
+      feePlan.paymentStatus = planRemaining === 0 && (feePlan.totalAgreedFee || 0) > 0
+        ? 'Paid'
+        : (planTotalPaid > 0 ? 'Partially Paid' : 'Pending');
+      await feePlan.save();
+
+      const spForUpdate = await StudentProfile.findOne({ userId: installment.studentId }).select('enrolledCourseId').lean();
+      const isCurrentActiveCourse = !spForUpdate?.enrolledCourseId || !feePlan.courseId ||
+        spForUpdate.enrolledCourseId.toString() === feePlan.courseId.toString();
+
       if (remainingP === 0 || paymentStatus === 'Paid') {
         installment.status = 'Paid';
         installment.overdueDays = 0;
         installment.lastReminderType = 'Payment Completed';
 
-        // 1. Update Student Profile Status to 'Paid'
-        await StudentProfile.findOneAndUpdate(
-          { userId: installment.studentId },
-          {
-            feePaymentStatus: 'Paid',
-            lastPaymentDate: paymentDate || new Date()
-          }
-        );
+        // 1. Update Student Profile only if this payment belongs to their current active course
+        if (isCurrentActiveCourse) {
+          await StudentProfile.findOneAndUpdate(
+            { userId: installment.studentId },
+            {
+              downPaymentCollected: planTotalPaid,
+              remainingPrincipal: planRemaining,
+              feePaymentStatus: planRemaining === 0 && (feePlan.totalAgreedFee || 0) > 0 ? 'Paid' : 'Partially Paid',
+              lastPaymentDate: paymentDate || new Date()
+            }
+          );
+        }
 
         // 2. Automatically generate next month's payment record (Requirement 3)
         nextInstallment = await generateNextMonthInstallment(
@@ -713,13 +765,17 @@ exports.recordPayment = async (req, res) => {
         );
       } else {
         installment.status = 'Partially Paid';
-        await StudentProfile.findOneAndUpdate(
-          { userId: installment.studentId },
-          {
-            feePaymentStatus: 'Partially Paid',
-            lastPaymentDate: paymentDate || new Date()
-          }
-        );
+        if (isCurrentActiveCourse) {
+          await StudentProfile.findOneAndUpdate(
+            { userId: installment.studentId },
+            {
+              downPaymentCollected: planTotalPaid,
+              remainingPrincipal: planRemaining,
+              feePaymentStatus: 'Partially Paid',
+              lastPaymentDate: paymentDate || new Date()
+            }
+          );
+        }
       }
       installment.isDummy = false;
       await installment.save();
@@ -1172,10 +1228,13 @@ exports.getAdminFeeDashboard = async (req, res) => {
     let totalExpectedFees = 0;
     let totalFeesCollected = 0;
 
-    // Map fee plans by studentId
-    const planByStudent = {};
+    // Group fee plans by studentId so we match the plan for the student's active enrolled course
+    const plansByStudent = {};
     feePlans.forEach(p => {
-      if (p.studentId) planByStudent[p.studentId.toString()] = p;
+      if (!p.studentId) return;
+      const uid = p.studentId.toString();
+      if (!plansByStudent[uid]) plansByStudent[uid] = [];
+      plansByStudent[uid].push(p);
     });
 
     // Map installments by feePlanId
@@ -1197,19 +1256,39 @@ exports.getAdminFeeDashboard = async (req, res) => {
       const courseDomain = course ? (course.domain || 'Technical') : 'Technical';
       const monthlyFee = sp.monthlyFee || 2000;
 
-      const plan = planByStudent[u._id.toString()];
+      const studentPlans = plansByStudent[u._id.toString()] || [];
+      const activeCourseIdStr = course ? course._id.toString() : '';
+      const activeTitleLower = courseTitle.trim().toLowerCase();
+      const plan = studentPlans.find(p =>
+        (activeCourseIdStr && p.courseId && p.courseId.toString() === activeCourseIdStr) ||
+        (activeTitleLower && (p.programName || '').trim().toLowerCase() === activeTitleLower)
+      ) || studentPlans.find(p => sp.totalCourseFee > 0 && p.totalAgreedFee === sp.totalCourseFee) || studentPlans[0] || null;
       const studentInsts = plan ? (instsByPlan[plan._id.toString()] || []) : [];
 
-      // Verified transactions for this student
-      const studentTxns = transactions.filter(t => t.studentId?.toString() === u._id.toString() && t.status === 'Verified');
+      // Verified transactions strictly for this student's active course / matched feePlan
+      const studentTxns = transactions.filter(t => {
+        if (t.studentId?.toString() !== u._id.toString() || t.status !== 'Verified') return false;
+        if (plan && t.feePlanId) {
+          return t.feePlanId.toString() === plan._id.toString();
+        }
+        if (activeCourseIdStr && t.courseId) {
+          return t.courseId.toString() === activeCourseIdStr;
+        }
+        if (activeTitleLower && t.programName) {
+          return t.programName.trim().toLowerCase() === activeTitleLower;
+        }
+        return true;
+      });
       const sPaid = studentTxns.reduce((acc, curr) => acc + (curr.amount || 0), 0);
 
       // Total expected course fee from eligible LMS enrollment
-      const expectedTotal = plan ? (plan.totalAgreedFee || monthlyFee * 12) : (monthlyFee * 12);
-      const remainingTotal = Math.max(0, expectedTotal - sPaid);
+      const expectedTotal = plan ? (plan.totalAgreedFee || sp.totalCourseFee || monthlyFee * 12) : (sp.totalCourseFee || monthlyFee * 12);
+      const isMarkedPaid = plan?.paymentStatus === 'Paid' || sp.feePaymentStatus === 'Paid';
+      const effectivePaid = isMarkedPaid ? Math.max(sPaid, expectedTotal) : sPaid;
+      const remainingTotal = isMarkedPaid ? 0 : Math.max(0, expectedTotal - effectivePaid);
 
       totalExpectedFees += expectedTotal;
-      totalFeesCollected += sPaid;
+      totalFeesCollected += effectivePaid;
 
       // Current active installment (earliest pending or latest)
       const pendingInst = studentInsts.find(i => i.status === 'Pending' || i.status === 'Partially Paid' || i.status === 'Unpaid');
@@ -1219,7 +1298,7 @@ exports.getAdminFeeDashboard = async (req, res) => {
       if (remainingTotal === 0 && expectedTotal > 0) {
         status = 'Paid';
         paidStudentsList.push(u);
-      } else if (sPaid > 0) {
+      } else if (effectivePaid > 0) {
         status = 'Partially Paid';
         pendingStudentsList.push(u);
       } else {
@@ -1241,9 +1320,10 @@ exports.getAdminFeeDashboard = async (req, res) => {
         domain: courseDomain,
         monthlyFee,
         totalExpected: expectedTotal,
-        amountPaid: sPaid,
+        amountPaid: effectivePaid,
         pendingAmount: remainingTotal,
         paymentStatus: status,
+        courseStatus: plan?.courseStatus || sp.enrollmentStatus || 'Active',
         dueDate: latestInst ? latestInst.dueDate : new Date(),
         lastPaymentDate: studentTxns[0]?.paymentDate || sp.lastPaymentDate || null,
         installmentId: latestInst ? latestInst._id : null,

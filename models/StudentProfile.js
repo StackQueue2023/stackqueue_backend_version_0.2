@@ -107,6 +107,11 @@ const studentProfileSchema = new mongoose.Schema({
     default: 'Pending',
     index: true
   },
+  enrollmentStatus: {
+    type: String,
+    enum: ['Active', 'Course Completed', 'Course Discontinued', 'Completed', 'Discontinued'],
+    default: 'Active'
+  },
   lastPaymentDate: {
     type: Date
   },
@@ -146,7 +151,7 @@ const studentProfileSchema = new mongoose.Schema({
   stats: {
     challengesSolved: { type: Number, default: 0 },
     totalAttempts: { type: Number, default: 0 },
-    accuracyRate: { type: Number, default: 100 },
+    accuracyRate: { type: Number, default: 0 },
     timeSpentMinutes: { type: Number, default: 0 },
     dailyChallengesCompleted: { type: Number, default: 0 },
     projectsSubmitted: { type: Number, default: 0 }
