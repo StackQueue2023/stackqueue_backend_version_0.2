@@ -3,6 +3,189 @@ const User = require('../models/User');
 const InternshipBatch = require('../models/InternshipBatch');
 const InternshipStudent = require('../models/InternshipStudent');
 
+function normalizeBatchGroupingPart(val) {
+  return String(val || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function buildBatchGroupKey({ collegeName, courseName, batchSession = '' }) {
+  const col = normalizeBatchGroupingPart(collegeName) || 'unassigned-college';
+  const crs = normalizeBatchGroupingPart(courseName) || 'general';
+  const ses = normalizeBatchGroupingPart(batchSession);
+  return ses ? `${col}::${crs}::${ses}` : `${col}::${crs}`;
+}
+
+function groupStudentsByCollegeAndCourse(students = [], fallbackCourse = '') {
+  const groupMap = new Map();
+  for (const st of students) {
+    const collegeName = String(st.collegeName || st.college || '').replace(/\s+/g, ' ').trim() || 'Not Available';
+    const courseName = String(st.courseName || fallbackCourse || '').replace(/\s+/g, ' ').trim() || 'General Software Engineering';
+    const batchSession = String(st.batchSession || st.batchDetails || '').replace(/\s+/g, ' ').trim();
+    const groupKey = buildBatchGroupKey({ collegeName, courseName, batchSession });
+
+    if (!groupMap.has(groupKey)) {
+      groupMap.set(groupKey, {
+        groupKey,
+        collegeName,
+        courseName,
+        batchSession,
+        students: []
+      });
+    }
+    groupMap.get(groupKey).students.push({
+      ...st,
+      college: collegeName,
+      collegeName,
+      courseName,
+      batchSession,
+      groupKey
+    });
+  }
+  return Array.from(groupMap.values());
+}
+
+function sanitizeSheetTabTitle(raw, usedTitles) {
+  let base = String(raw || 'Batch')
+    .replace(/[\\/?*[\]:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 90) || 'Batch';
+  let candidate = base;
+  let counter = 2;
+  while (usedTitles.has(candidate.toLowerCase())) {
+    const suffix = ` (${counter++})`;
+    candidate = `${base.slice(0, 100 - suffix.length)}${suffix}`;
+  }
+  usedTitles.add(candidate.toLowerCase());
+  return candidate;
+}
+
+/**
+ * Creates a destination Google Sheet with one tab per (College + Course) batch
+ * when Google Service Account credentials are configured in environment variables.
+ */
+async function createBatchWiseGoogleSheet({ sheetName, groups }) {
+  let clientEmail = process.env.GOOGLE_CLIENT_EMAIL || '';
+  let privateKey = process.env.GOOGLE_PRIVATE_KEY || '';
+
+  if ((!clientEmail || !privateKey) && process.env.GOOGLE_SERVICE_ACCOUNT_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+      clientEmail = parsed.client_email || clientEmail;
+      privateKey = parsed.private_key || privateKey;
+    } catch (e) {
+      throw new Error(`Invalid GOOGLE_SERVICE_ACCOUNT_JSON: ${e.message}`);
+    }
+  }
+
+  if (!clientEmail || !privateKey) {
+    return { created: false, reason: 'GOOGLE_SHEETS_API_NOT_CONFIGURED' };
+  }
+
+  privateKey = privateKey.replace(/\\n/g, '\n');
+
+  const now = Math.floor(Date.now() / 1000);
+  const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claimB64 = Buffer.from(JSON.stringify({
+    iss: clientEmail,
+    scope: 'https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file',
+    aud: 'https://oauth2.googleapis.com/token',
+    exp: now + 3600,
+    iat: now
+  })).toString('base64url');
+
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(`${headerB64}.${claimB64}`);
+  const signatureB64 = signer.sign(privateKey, 'base64url');
+  const jwt = `${headerB64}.${claimB64}.${signatureB64}`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt
+    })
+  });
+  const tokenData = await tokenRes.json();
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(`Google Sheets API authentication failed: ${tokenData.error_description || tokenData.error || tokenRes.statusText}`);
+  }
+
+  const accessToken = tokenData.access_token;
+  const usedTitles = new Set();
+  const tabMeta = groups.map(g => {
+    const tabTitle = sanitizeSheetTabTitle(`${g.collegeName} - ${g.courseName}${g.batchSession ? ` (${g.batchSession})` : ''}`, usedTitles);
+    return { groupKey: g.groupKey, tabTitle, students: g.students };
+  });
+
+  const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      properties: { title: sheetName },
+      sheets: tabMeta.map((t, idx) => ({ properties: { sheetId: idx + 1, title: t.tabTitle } }))
+    })
+  });
+  const createData = await createRes.json();
+  if (!createRes.ok || !createData.spreadsheetId) {
+    throw new Error(`Google Sheet creation failed: ${createData.error?.message || createRes.statusText}`);
+  }
+
+  const spreadsheetId = createData.spreadsheetId;
+  const spreadsheetUrl = createData.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+
+  const valueRanges = tabMeta.map(t => ({
+    range: `'${t.tabTitle.replace(/'/g, "''")}'!A1`,
+    majorDimension: 'ROWS',
+    values: [
+      ['Student Name', 'Email', 'Phone', 'College Name', 'Course Name', 'Domain', 'Batch', 'Duration', 'Fee', 'Paid Amount', 'Payment Status'],
+      ...t.students.map(s => [
+        s.studentName || '',
+        s.email || '',
+        s.phone || s.mobileNumber || '',
+        s.collegeName || s.college || '',
+        s.courseName || '',
+        s.internshipDomain || '',
+        s.batchName || '',
+        s.duration || '',
+        Number(s.fee || 0),
+        Number(s.paidAmount || 0),
+        s.paymentStatus || 'Fully Paid'
+      ])
+    ]
+  }));
+
+  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      valueInputOption: 'USER_ENTERED',
+      data: valueRanges
+    })
+  });
+  const updateData = await updateRes.json();
+  if (!updateRes.ok) {
+    throw new Error(`Google Sheet tab population failed: ${updateData.error?.message || updateRes.statusText}`);
+  }
+
+  return {
+    created: true,
+    spreadsheetId,
+    spreadsheetUrl,
+    sheetName,
+    tabDetails: tabMeta.map(t => ({ groupKey: t.groupKey, tabTitle: t.tabTitle, studentCount: t.students.length }))
+  };
+}
+
 /**
  * Extracts Google Sheet ID and GID from any Google Sheets URL
  */
@@ -663,15 +846,21 @@ async function previewGoogleSheet(googleSheetUrl, options = {}) {
     const existingUserData = isExisting ? existingEmailMap.get(emailLower) : null;
     const existingIntData = existingIntMap.get(emailLower) || null;
 
+    const rawDomain = colMap.internshipDomainIdx !== -1 ? (r[colMap.internshipDomainIdx] || '').trim() : detectedInternshipDomain;
+    const cleanedRowDomain = rawDomain
+      .replace(/\s*[-–—]\s*(?:rs\.?|inr|₹)?\s*\d[\d,.]*\s*$/i, '')
+      .trim();
     const rawCourseCell = colMap.courseIdx !== -1 && r[colMap.courseIdx] ? r[colMap.courseIdx].trim() : '';
-    const rowCourse = overrideClean || ((rawCourseCell && !isDateLikeValue(rawCourseCell)) ? rawCourseCell : detectedCourse);
+    const rowCourse = overrideClean ||
+      (rawCourseCell && !isDateLikeValue(rawCourseCell) ? rawCourseCell : '') ||
+      (cleanedRowDomain && !isDateLikeValue(cleanedRowDomain) ? cleanedRowDomain : '') ||
+      detectedCourse;
     const rawCollege = colMap.collegeIdx !== -1 ? (r[colMap.collegeIdx] || '').trim() : '';
     const rawDept = colMap.deptIdx !== -1 ? (r[colMap.deptIdx] || '').trim() : '';
     const rawAcademicYear = colMap.academicYearIdx !== -1 ? (r[colMap.academicYearIdx] || '').trim() : '';
     const rawAcademicDegree = colMap.academicDegreeIdx !== -1 ? (r[colMap.academicDegreeIdx] || '').trim() : '';
     const rawPhoto = colMap.photoIdx !== -1 ? (r[colMap.photoIdx] || '').trim() : '';
     const rawRegNo = colMap.registerNumberIdx !== -1 ? (r[colMap.registerNumberIdx] || '').trim() : '';
-    const rawDomain = colMap.internshipDomainIdx !== -1 ? (r[colMap.internshipDomainIdx] || '').trim() : detectedInternshipDomain;
     const rawTimings = colMap.preferredTimingsIdx !== -1 ? (r[colMap.preferredTimingsIdx] || '').trim() : '';
     const rawMode = colMap.internshipModeIdx !== -1 ? (r[colMap.internshipModeIdx] || '').trim() : '';
     const rawPaymentScreenshot = colMap.paymentScreenshotIdx !== -1 ? (r[colMap.paymentScreenshotIdx] || '').trim() : '';
@@ -686,11 +875,21 @@ async function previewGoogleSheet(googleSheetUrl, options = {}) {
       (existingIntData?.batchId?.batchName && !isDateLikeValue(existingIntData.batchId.batchName) ? existingIntData.batchId.batchName : '') ||
       (existingIntData?.batchName && !isDateLikeValue(existingIntData.batchName) ? existingIntData.batchName : '');
     const resolvedCourse = dbCourseSafe || rowCourse;
-    const resolvedBatch = dbBatchSafe || detectedBatchName;
+    const rawBatchSession = colMap.batchIdx !== -1 ? (r[colMap.batchIdx] || '').trim() : '';
     const resolvedCollege = existingIntData?.college || rawCollege;
+    const groupKey = buildBatchGroupKey({
+      collegeName: resolvedCollege,
+      courseName: resolvedCourse,
+      batchSession: rawBatchSession
+    });
+    const resolvedBatch = dbBatchSafe || `${resolvedCourse} (${resolvedCollege || 'Batch'})`;
 
-    // Payments — newly imported students default to Paid (Fully Paid); existing DB records preserve manual status
-    let fee = colMap.feeIdx !== -1 ? parseCurrency(r[colMap.feeIdx]) : 1200;
+    // Payments — extract fee from Fee column OR from Internship Domain suffix (e.g. "-Rs.500", "- Rs 1200"), else default 1200
+    const domainFeeMatch = rawDomain.match(/[-–—]\s*(?:rs\.?|inr|₹)?\s*(\d[\d,.]*)\s*$/i);
+    const parsedDomainFee = domainFeeMatch ? parseCurrency(domainFeeMatch[1]) : 0;
+    let fee = colMap.feeIdx !== -1
+      ? parseCurrency(r[colMap.feeIdx])
+      : (parsedDomainFee > 0 ? parsedDomainFee : 1200);
     let paid = colMap.paidIdx !== -1 ? parseCurrency(r[colMap.paidIdx]) : fee;
     const rawSheetStatus = colMap.statusIdx !== -1 ? (r[colMap.statusIdx] || '').trim() : '';
 
@@ -756,6 +955,8 @@ async function previewGoogleSheet(googleSheetUrl, options = {}) {
       mobileNumber: rawPhone,
       courseName: resolvedCourse,
       batchName: resolvedBatch,
+      batchSession: rawBatchSession,
+      groupKey,
       batchId: existingIntData?.batchId?._id ? String(existingIntData.batchId._id) : (existingBatch?._id ? String(existingBatch._id) : null),
       duration: parsedCommencement.displayRange || detectedDuration,
       internshipStartDate: parsedCommencement.startDate || detectedStartDate,
@@ -790,6 +991,17 @@ async function previewGoogleSheet(googleSheetUrl, options = {}) {
   const validStudentsCount = studentsPreview.filter(s => s.isValid).length;
   const invalidStudentsCount = studentsPreview.filter(s => !s.isValid).length;
   const existingStudentsCount = studentsPreview.filter(s => s.isExistingUser).length;
+  const groupedBatches = groupStudentsByCollegeAndCourse(
+    studentsPreview.filter(s => s.isValid),
+    detectedCourse
+  ).map(g => ({
+    groupKey: g.groupKey,
+    collegeName: g.collegeName,
+    courseName: g.courseName,
+    batchSession: g.batchSession,
+    studentCount: g.students.length,
+    totalExpectedFees: g.students.reduce((sum, s) => sum + Number(s.fee || 0), 0)
+  }));
 
   return {
     success: true,
@@ -815,6 +1027,8 @@ async function previewGoogleSheet(googleSheetUrl, options = {}) {
     existingStudentsCount,
     missingCount: invalidStudentsCount,
     newStudentsCount: studentsPreview.filter(s => s.isValid && !s.isExistingUser).length,
+    batchGroups: groupedBatches,
+    batchGroupCount: groupedBatches.length,
     headers: headerRow,
     columnMapping: {
       studentName: colMap.nameIdx !== -1 ? headerRow[colMap.nameIdx] : 'Not Found',
@@ -861,5 +1075,9 @@ module.exports = {
   getNextBatchSequenceForCourse,
   withCourseBatchLock,
   isDateLikeValue,
-  escapeRegex
+  escapeRegex,
+  normalizeBatchGroupingPart,
+  buildBatchGroupKey,
+  groupStudentsByCollegeAndCourse,
+  createBatchWiseGoogleSheet
 };

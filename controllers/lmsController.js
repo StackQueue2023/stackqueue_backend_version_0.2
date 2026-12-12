@@ -13,11 +13,32 @@ const StudentLeave = require('../models/StudentLeave');
 const StudentAttendance = require('../models/StudentAttendance');
 const Notification = require('../models/Notification');
 const Batch = require('../models/Batch');
+const College = require('../models/College');
 const FeePlan = require('../models/FeePlan');
+
+async function resolveStudentCollege({ studentCollegeId, collegeName }) {
+  if (studentCollegeId) {
+    const cDoc = await College.findById(studentCollegeId).select('_id name').lean();
+    if (cDoc) {
+      return { studentCollegeId: cDoc._id, collegeName: cDoc.name };
+    }
+  }
+  const cleanName = String(collegeName || '').trim();
+  if (cleanName) {
+    const escaped = cleanName.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const cDoc = await College.findOne({ name: { $regex: new RegExp(`^${escaped}$`, 'i') } }).select('_id name').lean();
+    if (cDoc) {
+      return { studentCollegeId: cDoc._id, collegeName: cDoc.name };
+    }
+    return { studentCollegeId: null, collegeName: cleanName };
+  }
+  return { studentCollegeId: null, collegeName: '' };
+}
 const MonthlyInstallment = require('../models/MonthlyInstallment');
 const PaymentTransaction = require('../models/PaymentTransaction');
 const PaymentReceipt = require('../models/PaymentReceipt');
 const { awardQuestionXpIdempotent } = require('../services/xpEngine');
+const { syncStudentCourseProgress } = require('../services/courseProgressSyncService');
 
 /**
  * Helper to ensure student has an active FeePlan and Month 1 installment
@@ -305,6 +326,8 @@ exports.adminCreateStudent = async (req, res) => {
       isExistingStudent,
       studentCategory,
       collegeId,
+      studentCollegeId,
+      collegeName,
       department,
       academicYear,
       trainingName,
@@ -421,40 +444,97 @@ exports.adminCreateStudent = async (req, res) => {
       // Check / update StudentProfile
       let profile = await StudentProfile.findOne({ userId: targetUser._id });
       if (!profile) {
+        const initCourseDoc = courseId ? await Course.findById(courseId).select('title slug domain').lean() : null;
+        const initDomain = (initCourseDoc?.slug || initCourseDoc?.domain || '').toLowerCase().trim();
         profile = await StudentProfile.create({
           userId: targetUser._id,
           studentId: targetUser.studentId || normStudentId,
           enrolledCourseId: courseId || null,
+          domain: initDomain || null,
           assignedTutorId: tutorId || null,
           learningMode: (learningMode === 'OFFLINE' ? 'OFFLINE' : 'ONLINE'),
           batchId: batchId || null,
           monthlyFee: parsedMonthlyFee,
           feePaymentStatus: 'Pending',
-          totalXp: 100
+          totalXp: 100,
+          enrolledCourses: courseId ? [{
+            courseId,
+            courseName: initCourseDoc?.title || '',
+            domain: initDomain,
+            assignedTutorId: tutorId || null,
+            batchId: batchId || null,
+            enrolledAt: new Date(),
+            enrollmentStatus: 'Active',
+            courseStatus: 'Not Started',
+            progressPercentage: 0,
+            completedModulesCount: 0,
+            totalModulesCount: 0,
+            completionDate: null
+          }] : []
         });
       } else {
         // If courseId provided, check if student already has this course
         if (courseId) {
           const isSameCourse = profile.enrolledCourseId && profile.enrolledCourseId.toString() === courseId.toString();
-          const isInPrevious = profile.previousCourses && profile.previousCourses.some(p => p.courseId && p.courseId.toString() === courseId.toString());
+          const isInEnrolledList = Array.isArray(profile.enrolledCourses) && profile.enrolledCourses.some(
+            c => c.courseId && c.courseId.toString() === courseId.toString()
+          );
 
-          if (isSameCourse) {
+          if (isSameCourse || isInEnrolledList) {
             return res.status(400).json({
               success: false,
               message: `Student ${targetUser.name} (${targetUser.studentId}) is ALREADY enrolled in this course!`
             });
           }
 
-          // Move current course to previousCourses history if different
-          if (profile.enrolledCourseId) {
-            profile.previousCourses.push({
+          if (!Array.isArray(profile.enrolledCourses)) {
+            profile.enrolledCourses = [];
+          }
+
+          // Preserve existing primary course in enrolledCourses (never mark it completed just because a new course is added)
+          if (profile.enrolledCourseId && !profile.enrolledCourses.some(c => c.courseId?.toString() === profile.enrolledCourseId.toString())) {
+            profile.enrolledCourses.push({
               courseId: profile.enrolledCourseId,
               domain: profile.domain || '',
-              completedAt: new Date()
+              assignedTutorId: profile.assignedTutorId || null,
+              batchId: profile.batchId || null,
+              enrolledAt: profile.createdAt || new Date(),
+              enrollmentStatus: profile.enrollmentStatus || 'Active',
+              courseStatus: 'Not Started',
+              progressPercentage: 0,
+              completedModulesCount: 0,
+              totalModulesCount: 0,
+              completionDate: null
             });
           }
 
+          const newCourseDoc = await Course.findById(courseId).select('title slug domain').lean();
+          const newCourseDomain = (newCourseDoc?.slug || newCourseDoc?.domain || '').toLowerCase().trim();
+
+          profile.enrolledCourses.push({
+            courseId,
+            courseName: newCourseDoc?.title || '',
+            domain: newCourseDomain,
+            assignedTutorId: tutorId || profile.assignedTutorId || null,
+            batchId: batchId || profile.batchId || null,
+            enrolledAt: new Date(),
+            enrollmentStatus: 'Active',
+            courseStatus: 'Not Started',
+            progressPercentage: 0,
+            completedModulesCount: 0,
+            totalModulesCount: 0,
+            completionDate: null
+          });
+
+          // Preserve existing student's college association; only fill if previously unset
+          if (!profile.studentCollegeId && (studentCollegeId || collegeName)) {
+            const resolvedCol = await resolveStudentCollege({ studentCollegeId, collegeName });
+            profile.studentCollegeId = resolvedCol.studentCollegeId;
+            if (resolvedCol.collegeName) profile.collegeName = resolvedCol.collegeName;
+          }
+
           profile.enrolledCourseId = courseId;
+          if (newCourseDomain) profile.domain = newCourseDomain;
         }
 
         if (monthlyFee !== undefined) profile.monthlyFee = parsedMonthlyFee;
@@ -621,12 +701,19 @@ exports.adminCreateStudent = async (req, res) => {
       }
     }
 
+    const resolvedNewCollege = await resolveStudentCollege({
+      studentCollegeId: studentCollegeId || collegeId,
+      collegeName
+    });
+
     const profile = await StudentProfile.create({
       userId: user._id,
       studentId: normStudentId,
       studentType: isTemporaryTraining ? 'TRAINING_TEMPORARY' : 'LMS',
       studentCategory: normalizedStudentCategory,
       collegeId: collegeId || selectedBatch?.collegeId || null,
+      studentCollegeId: resolvedNewCollege.studentCollegeId || null,
+      collegeName: resolvedNewCollege.collegeName || '',
       department: department || selectedBatch?.department || '',
       academicYear: academicYear || selectedBatch?.academicYear || '',
       trainingName: trainingName || selectedBatch?.name || '',
@@ -735,6 +822,7 @@ exports.lookupStudentById = async (req, res) => {
       .populate('userId', 'name email username studentId phone avatar isActive')
       .populate('enrolledCourseId', 'title slug level code category')
       .populate('previousCourses.courseId', 'title slug level code category')
+      .populate('studentCollegeId', 'name code city')
       .populate('assignedTutorId', 'name email')
       .populate('batchId', 'name code mode');
 
@@ -745,16 +833,23 @@ exports.lookupStudentById = async (req, res) => {
       });
     }
 
-    const enrolledCourseIds = [];
+    const enrolledCourseIdSet = new Set();
     if (profile.enrolledCourseId?._id) {
-      enrolledCourseIds.push(profile.enrolledCourseId._id.toString());
+      enrolledCourseIdSet.add(profile.enrolledCourseId._id.toString());
+    }
+    if (Array.isArray(profile.enrolledCourses)) {
+      profile.enrolledCourses.forEach(c => {
+        if (c.courseId?._id) enrolledCourseIdSet.add(c.courseId._id.toString());
+        else if (c.courseId) enrolledCourseIdSet.add(c.courseId.toString());
+      });
     }
     if (profile.previousCourses) {
       profile.previousCourses.forEach(p => {
-        if (p.courseId?._id) enrolledCourseIds.push(p.courseId._id.toString());
-        else if (p.courseId) enrolledCourseIds.push(p.courseId.toString());
+        if (p.courseId?._id) enrolledCourseIdSet.add(p.courseId._id.toString());
+        else if (p.courseId) enrolledCourseIdSet.add(p.courseId.toString());
       });
     }
+    const enrolledCourseIds = Array.from(enrolledCourseIdSet);
 
     return res.json({
       success: true,
@@ -766,6 +861,8 @@ exports.lookupStudentById = async (req, res) => {
         phone: user.phone || '',
         academicYear: profile.academicYear || 'First Year',
         department: profile.department || 'CSE',
+        studentCollegeId: profile.studentCollegeId?._id || profile.studentCollegeId || null,
+        collegeName: profile.studentCollegeId?.name || profile.collegeName || '',
         enrolledCourse: profile.enrolledCourseId,
         enrolledCourseIds,
         profile
@@ -972,6 +1069,7 @@ exports.adminGetStudents = async (req, res) => {
       StudentProfile.find(filter)
         .populate('userId', 'name email username studentId phone avatar isActive role studentType')
         .populate('enrolledCourseId', 'title slug level durationWeeks')
+        .populate('studentCollegeId', 'name code city')
         .populate('assignedTutorId', 'name email')
         .populate('batchId', 'name code mode startDate endDate startTime endTime')
         .sort({ createdAt: -1 })
@@ -1001,6 +1099,8 @@ exports.adminGetStudents = async (req, res) => {
 
     const formattedStudents = profiles.map((p) => {
       const studentObj = { ...p };
+      studentObj.collegeName = p.studentCollegeId?.name || p.collegeName || '';
+      studentObj.studentCollegeId = p.studentCollegeId?._id || p.studentCollegeId || null;
       const uIdStr = p.userId?._id?.toString();
       const cIdStr = p.enrolledCourseId?._id?.toString();
       const cTitleLower = (p.enrolledCourseId?.title || '').trim().toLowerCase();
@@ -2667,6 +2767,14 @@ exports.adminUpdateStudent = async (req, res) => {
       profile.totalHours = updatedCourseDoc.totalHours || 120;
     }
     if (tutorId !== undefined) profile.assignedTutorId = tutorId || null;
+    if (req.body.studentCollegeId !== undefined || req.body.collegeName !== undefined) {
+      const resolvedCol = await resolveStudentCollege({
+        studentCollegeId: req.body.studentCollegeId,
+        collegeName: req.body.collegeName
+      });
+      profile.studentCollegeId = resolvedCol.studentCollegeId;
+      profile.collegeName = resolvedCol.collegeName;
+    }
     if (req.body.monthlyFee !== undefined && !isNaN(Number(req.body.monthlyFee)) && Number(req.body.monthlyFee) >= 0) {
       const updatedFee = Number(req.body.monthlyFee);
       profile.monthlyFee = updatedFee;
@@ -2694,8 +2802,12 @@ exports.adminUpdateStudent = async (req, res) => {
       targetPlan = await FeePlan.findOne({ studentId: user._id, courseId: targetCourseObjId, category: 'Courses' }).sort({ createdAt: 1 });
     }
 
-    if (requestedPayStatus && ['Paid', 'Fully Paid', 'Partially Paid', 'Pending'].includes(requestedPayStatus)) {
-      const normalizedPayStatus = requestedPayStatus === 'Fully Paid' ? 'Paid' : requestedPayStatus;
+    if (requestedPayStatus && ['Paid', 'Fully Paid', 'Paid in Full', 'Partially Paid', 'Pending', 'Payment Pending'].includes(requestedPayStatus)) {
+      const normalizedPayStatus = (requestedPayStatus === 'Fully Paid' || requestedPayStatus === 'Paid in Full')
+        ? 'Paid'
+        : requestedPayStatus === 'Payment Pending'
+          ? 'Pending'
+          : requestedPayStatus;
       if (targetPlan) {
         const verifiedTxns = await PaymentTransaction.find({ feePlanId: targetPlan._id, status: 'Verified' }).select('amount').lean();
         const historicalPaid = verifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
@@ -2759,8 +2871,34 @@ exports.adminUpdateStudent = async (req, res) => {
         }
       }
 
+      const discDate = normalizedCourseStatus === 'Course Discontinued' ? new Date() : null;
+
+      // Update per-course status independently in enrolledCourses without affecting other courses
+      if (Array.isArray(profile.enrolledCourses) && profile.enrolledCourses.length > 0) {
+        const matchCourseIdStr = targetCourseObjId
+          ? targetCourseObjId.toString()
+          : (profile.enrolledCourseId ? profile.enrolledCourseId.toString() : null);
+
+        profile.enrolledCourses.forEach((ec) => {
+          if (ec.courseId && matchCourseIdStr && ec.courseId.toString() === matchCourseIdStr) {
+            ec.enrollmentStatus = normalizedCourseStatus;
+            if (normalizedCourseStatus === 'Course Discontinued') {
+              ec.courseStatus = 'Discontinued';
+              ec.discontinuedDate = ec.discontinuedDate || discDate;
+            } else if (normalizedCourseStatus === 'Course Completed') {
+              ec.courseStatus = 'Completed';
+              ec.discontinuedDate = null;
+            } else {
+              ec.courseStatus = ec.completedModulesCount > 0 ? 'In Progress' : 'Not Started';
+              ec.discontinuedDate = null;
+            }
+          }
+        });
+      }
+
       if (!profile.enrolledCourseId || !targetCourseObjId || profile.enrolledCourseId.toString() === targetCourseObjId.toString()) {
         profile.enrollmentStatus = normalizedCourseStatus;
+        profile.discontinuedDate = normalizedCourseStatus === 'Course Discontinued' ? (profile.discontinuedDate || discDate) : null;
       }
     }
 
@@ -2769,6 +2907,7 @@ exports.adminUpdateStudent = async (req, res) => {
     const populatedProfile = await StudentProfile.findById(profile._id)
       .populate('userId', 'name email username studentId phone avatar isActive')
       .populate('enrolledCourseId')
+      .populate('studentCollegeId', 'name code city')
       .populate('assignedTutorId', 'name email');
 
     return res.json({

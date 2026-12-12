@@ -6,6 +6,8 @@ const DailyReport = require('../models/DailyReport');
 const Attendance = require('../models/Attendance');
 const Batch = require('../models/Batch');
 const Module = require('../models/Module');
+const Session = require('../models/Session');
+const StudentAttendance = require('../models/StudentAttendance');
 const StudentModuleStatus = require('../models/StudentModuleStatus');
 
 // GET /api/trainer/dashboard
@@ -101,89 +103,269 @@ exports.getAssignedStudents = async (req, res) => {
       }
     }
 
-    // 2. Query students:
-    // a) Belong to one of this tutor's batches, OR
-    // b) Assigned directly to this tutor and have NO batch (individual students).
-    // Note: If a student belongs to another tutor's batch, they are strictly excluded!
+    // 2. Query students assigned to this tutor via batch, primary assignedTutorId, or per-course enrolledCourses.assignedTutorId
     const query = {
       $or: [
         { batchId: { $in: tutorBatchIds } },
-        {
-          assignedTutorId: trainerUserId,
-          $or: [{ batchId: null }, { batchId: { $exists: false } }]
-        }
+        { assignedTutorId: trainerUserId },
+        { 'enrolledCourses.assignedTutorId': trainerUserId }
       ]
     };
 
-    let students = await StudentProfile.find(query)
+    const rawStudents = await StudentProfile.find(query)
       .populate('userId', 'name email username avatar isActive studentId phone')
-      .populate('batchId', 'name code batchType department academicYear courseId')
+      .populate('batchId', 'name code batchType department academicYear courseId trainerId')
       .populate('collegeId', 'name city code')
+      .populate('studentCollegeId', 'name city code')
       .populate('enrolledCourseId', 'title slug category code')
+      .populate('enrolledCourses.courseId', 'title slug category code')
+      .populate('enrolledCourses.assignedTutorId', 'name email')
       .populate('assignedTutorId', 'name email')
       .sort({ createdAt: -1 });
 
-    // 3. Compute module / syllabus progress for each student
-    const enrichedStudents = await Promise.all(students.map(async (st) => {
-      const studentObj = st.toObject();
-      const courseId = st.enrolledCourseId?._id;
-      let totalModules = 0;
+    // Exclude inactive or missing user records
+    const students = rawStudents.filter(st => st.userId && st.userId.isActive !== false);
+
+    const tutorBatchIdSet = new Set(tutorBatchIds.map(id => id.toString()));
+    const trainerIdStr = trainerUserId.toString();
+
+    // Collect all relevant studentUserIds and courseIds for batch queries
+    const studentUserIds = Array.from(new Set(students.map(st => st.userId._id.toString())));
+    const courseIdSet = new Set();
+    students.forEach(st => {
+      if (st.enrolledCourseId?._id) courseIdSet.add(st.enrolledCourseId._id.toString());
+      if (Array.isArray(st.enrolledCourses)) {
+        st.enrolledCourses.forEach(ec => {
+          const cid = ec.courseId?._id || ec.courseId;
+          if (cid) courseIdSet.add(cid.toString());
+        });
+      }
+    });
+    const allCourseIds = Array.from(courseIdSet);
+
+    const [allModules, allModuleStatuses, allSessions, allDailyAttendances] = await Promise.all([
+      allCourseIds.length > 0
+        ? Module.find({ courseId: { $in: allCourseIds }, isArchived: { $ne: true } }).sort({ order: 1 }).lean()
+        : [],
+      studentUserIds.length > 0
+        ? StudentModuleStatus.find({ studentId: { $in: studentUserIds } }).lean()
+        : [],
+      studentUserIds.length > 0
+        ? Session.find({ studentIds: { $in: studentUserIds } }).select('courseId studentIds attendance').lean()
+        : [],
+      studentUserIds.length > 0
+        ? StudentAttendance.find({ studentId: { $in: studentUserIds } }).select('studentId courseId status').lean()
+        : []
+    ]);
+
+    const modulesByCourse = new Map();
+    allModules.forEach(m => {
+      const cid = String(m.courseId);
+      if (!modulesByCourse.has(cid)) modulesByCourse.set(cid, []);
+      modulesByCourse.get(cid).push(m);
+    });
+
+    const statusByStudentMod = new Map();
+    allModuleStatuses.forEach(ms => {
+      statusByStudentMod.set(`${String(ms.studentId)}::${String(ms.moduleId)}`, ms.status);
+    });
+
+    const computeCourseMetrics = (uIdStr, courseIdStr, enrollmentItem = null) => {
+      const modules = modulesByCourse.get(courseIdStr) || [];
+      const totalModules = modules.length;
       let completedModules = 0;
       let processingModules = 0;
       let currentModuleName = 'Not Started';
 
-      if (courseId) {
-        const modules = await Module.find({ courseId }).sort({ order: 1 });
-        totalModules = modules.length;
-
-        if (totalModules > 0) {
-          const modIds = modules.map(m => m._id);
-          const statuses = await StudentModuleStatus.find({
-            studentId: st.userId?._id || st.userId,
-            moduleId: { $in: modIds }
-          });
-
-          const statusByModId = new Map(statuses.map(s => [s.moduleId.toString(), s.status]));
-
-          for (const m of modules) {
-            const s = statusByModId.get(m._id.toString()) || (m.order === 1 ? 'processing' : 'not_started');
-            if (s === 'completed') {
-              completedModules++;
-            } else if (s === 'processing') {
-              processingModules++;
-              if (currentModuleName === 'Not Started') {
-                currentModuleName = m.title;
-              }
-            }
-          }
-
-          if (currentModuleName === 'Not Started' && modules.length > 0) {
-            currentModuleName = modules[0].title;
-          }
+      for (const m of modules) {
+        const s = statusByStudentMod.get(`${uIdStr}::${String(m._id)}`) || 'not_started';
+        if (s === 'completed') {
+          completedModules++;
+        } else if (s === 'processing') {
+          processingModules++;
+          if (currentModuleName === 'Not Started') currentModuleName = m.title;
         }
       }
 
-      const progressPercent = totalModules > 0
-        ? Math.round((completedModules / totalModules) * 100)
-        : 0;
+      if (currentModuleName === 'Not Started' && modules.length > 0) {
+        currentModuleName = modules[0].title;
+      }
 
-      const hasBatch = Boolean(st.batchId && st.batchId.name);
+      const pendingModules = Math.max(0, totalModules - completedModules);
+      const progressPercent = totalModules > 0 ? Math.round((completedModules / totalModules) * 100) : 0;
+
+      // Course-scoped attendance
+      let present = 0;
+      let marked = 0;
+      allSessions.forEach(sess => {
+        if (sess.courseId && String(sess.courseId) !== courseIdStr) return;
+        const att = (sess.attendance || []).find(a => String(a.studentId) === uIdStr);
+        if (att && att.status && att.status !== 'PENDING') {
+          marked++;
+          if (att.status === 'PRESENT' || att.status === 'LATE') present++;
+        }
+      });
+      allDailyAttendances.forEach(da => {
+        if (String(da.studentId) !== uIdStr) return;
+        if (da.courseId && String(da.courseId) !== courseIdStr) return;
+        marked++;
+        if (da.status === 'Present') present++;
+      });
+      const attendancePercentage = marked > 0 ? Math.round((present / marked) * 100) : 0;
+
+      const rawStatus = enrollmentItem?.enrollmentStatus || enrollmentItem?.courseStatus || 'Active';
+      let learningStatus = 'Not Started';
+      if (rawStatus === 'Discontinued' || rawStatus === 'Course Discontinued') {
+        learningStatus = 'Discontinued';
+      } else if (totalModules > 0 && completedModules >= totalModules) {
+        learningStatus = 'Completed';
+      } else if (completedModules > 0 || processingModules > 0) {
+        learningStatus = 'In Progress';
+      }
+
       return {
+        totalModules,
+        completedModules,
+        pendingModules,
+        processingModules,
+        progressPercent,
+        currentModuleName,
+        attendancePercentage,
+        learningStatus
+      };
+    };
+
+    // 3. Build backward-compatible enrichedStudents AND course-wise aggregation scoped strictly to this tutor
+    const courseCardMap = new Map();
+    const enrichedStudents = [];
+
+    for (const st of students) {
+      const studentObj = st.toObject();
+      const u = st.userId;
+      const uIdStr = String(u._id);
+      const hasBatch = Boolean(st.batchId && st.batchId.name);
+      const batchBelongsToTutor = hasBatch && tutorBatchIdSet.has(String(st.batchId._id));
+      const primaryTutorMatch = st.assignedTutorId && String(st.assignedTutorId._id || st.assignedTutorId) === trainerIdStr;
+      const collegeName = st.studentCollegeId?.name || st.collegeName || st.collegeId?.name || '—';
+
+      // Build list of this student's courses assigned to THIS tutor
+      const tutorCourseEntries = [];
+      const seenCourseIds = new Set();
+
+      if (Array.isArray(st.enrolledCourses) && st.enrolledCourses.length > 0) {
+        for (const ec of st.enrolledCourses) {
+          const cObj = ec.courseId && typeof ec.courseId === 'object' ? ec.courseId : null;
+          const cid = cObj ? String(cObj._id) : (ec.courseId ? String(ec.courseId) : null);
+          if (!cid || seenCourseIds.has(cid)) continue;
+
+          const ecTutorId = ec.assignedTutorId
+            ? String(ec.assignedTutorId._id || ec.assignedTutorId)
+            : (st.assignedTutorId ? String(st.assignedTutorId._id || st.assignedTutorId) : null);
+          const isBatchCourseMatch = batchBelongsToTutor && (!st.batchId.courseId || String(st.batchId.courseId) === cid);
+
+          if (ecTutorId === trainerIdStr || isBatchCourseMatch) {
+            seenCourseIds.add(cid);
+            tutorCourseEntries.push({
+              courseId: cid,
+              courseObj: cObj,
+              courseName: cObj?.title || ec.courseName || 'Course',
+              courseCode: cObj?.code || '',
+              category: cObj?.category || '',
+              slug: cObj?.slug || ec.domain || '',
+              enrollmentItem: ec
+            });
+          }
+        }
+      } else if (st.enrolledCourseId) {
+        const cObj = st.enrolledCourseId;
+        const cid = String(cObj._id);
+        if (primaryTutorMatch || batchBelongsToTutor) {
+          seenCourseIds.add(cid);
+          tutorCourseEntries.push({
+            courseId: cid,
+            courseObj: cObj,
+            courseName: cObj.title || 'Course',
+            courseCode: cObj.code || '',
+            category: cObj.category || '',
+            slug: cObj.slug || st.domain || '',
+            enrollmentItem: { enrollmentStatus: st.enrollmentStatus }
+          });
+        }
+      }
+
+      if (tutorCourseEntries.length === 0) continue;
+
+      // Primary metrics for backward-compatible enrichedStudents list
+      const primaryEntry = tutorCourseEntries[0];
+      const primaryMetrics = computeCourseMetrics(uIdStr, primaryEntry.courseId, primaryEntry.enrollmentItem);
+      enrichedStudents.push({
         ...studentObj,
         hasBatch,
         isIndividual: !hasBatch,
         actualBatchName: hasBatch ? st.batchId.name : null,
         actualBatchCode: hasBatch ? st.batchId.code : null,
+        collegeName,
         assignedTutorName: st.assignedTutorId?.name || req.user.name || 'Tutor',
-        courseTitle: st.enrolledCourseId?.title || (st.domain ? st.domain.toUpperCase() : 'General'),
-        progress: {
-          totalModules,
-          completedModules,
-          processingModules,
-          progressPercent,
-          currentModuleName
+        courseTitle: primaryEntry.courseName,
+        progress: primaryMetrics
+      });
+
+      // Add each course independently to courseCardMap
+      for (const ce of tutorCourseEntries) {
+        const metrics = computeCourseMetrics(uIdStr, ce.courseId, ce.enrollmentItem);
+        if (!courseCardMap.has(ce.courseId)) {
+          courseCardMap.set(ce.courseId, {
+            courseId: ce.courseId,
+            courseName: ce.courseName,
+            courseCode: ce.courseCode,
+            category: ce.category,
+            slug: ce.slug,
+            status: 'Active',
+            studentIdsSet: new Set(),
+            students: []
+          });
         }
-      };
+
+        const card = courseCardMap.get(ce.courseId);
+        if (!card.studentIdsSet.has(uIdStr)) {
+          card.studentIdsSet.add(uIdStr);
+          card.students.push({
+            _id: `${st._id}_${ce.courseId}`,
+            profileId: st._id,
+            userId: u,
+            studentName: u.name || 'Student',
+            studentId: st.studentId || u.studentId || '—',
+            username: u.username || '—',
+            email: u.email || '—',
+            collegeName,
+            batchName: hasBatch ? st.batchId.name : 'Individual Assignment',
+            batchCode: hasBatch ? st.batchId.code : null,
+            hasBatch,
+            courseId: ce.courseId,
+            courseName: ce.courseName,
+            courseProgress: metrics.progressPercent,
+            completedModules: metrics.completedModules,
+            pendingModules: metrics.pendingModules,
+            totalModules: metrics.totalModules,
+            attendancePercentage: metrics.attendancePercentage,
+            learningStatus: metrics.learningStatus,
+            progress: metrics
+          });
+        }
+      }
+    }
+
+    const coursesData = Array.from(courseCardMap.values()).map(c => ({
+      courseId: c.courseId,
+      courseName: c.courseName,
+      courseCode: c.courseCode,
+      category: c.category,
+      slug: c.slug,
+      status: c.status,
+      assignedStudentCount: c.students.length,
+      activeStudentCount: c.students.filter(s => s.learningStatus !== 'Completed' && s.learningStatus !== 'Discontinued').length,
+      completedStudentCount: c.students.filter(s => s.learningStatus === 'Completed').length,
+      students: c.students
     }));
 
     // 4. Group batches with their enrolled students
@@ -207,6 +389,7 @@ exports.getAssignedStudents = async (req, res) => {
 
     return res.json({
       success: true,
+      courses: coursesData,
       data: enrichedStudents,
       batches: batchesData,
       individualStudents,

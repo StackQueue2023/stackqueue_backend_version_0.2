@@ -104,37 +104,84 @@ exports.getContactMessages = async (req, res) => {
 exports.updateContactMessage = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, adminReply } = req.body;
+    const { status, adminReply, forceResend } = req.body;
 
     const message = await ContactMessage.findById(id);
     if (!message) {
       return res.status(404).json({ success: false, message: 'Message not found' });
     }
 
-    if (status) message.status = status;
-    let emailSent = false;
-    if (adminReply !== undefined && String(adminReply).trim()) {
-      message.adminReply = String(adminReply).trim();
-      message.repliedAt = new Date();
-      if (!status) message.status = 'REPLIED';
+    const trimmedReply = adminReply !== undefined ? String(adminReply).trim() : '';
 
-      emailSent = await sendEnquiryReplyToStudent({
-        toEmail: message.email,
-        studentName: message.name,
-        subject: message.subject,
-        originalMessage: message.message,
-        adminReply: message.adminReply
-      });
+    if (trimmedReply) {
+      // Prevent duplicate email delivery if this exact reply was already emailed
+      if (message.replyEmailSent && message.lastEmailedReplyText === trimmedReply && !forceResend) {
+        if (message.status !== 'REPLIED') {
+          message.status = 'REPLIED';
+          await message.save();
+        }
+        return res.json({
+          success: true,
+          emailSent: true,
+          alreadySent: true,
+          message: 'Reply saved and email sent successfully.',
+          data: message
+        });
+      }
+
+      // Preserve admin reply in DB before attempting delivery (do NOT mark REPLIED yet)
+      message.adminReply = trimmedReply;
+      if (message.status === 'UNREAD') message.status = 'READ';
+
+      try {
+        const delivery = await sendEnquiryReplyToStudent({
+          toEmail: message.email,
+          studentName: message.name,
+          subject: message.subject,
+          originalMessage: message.message,
+          adminReply: trimmedReply
+        });
+
+        message.status = 'REPLIED';
+        message.repliedAt = new Date();
+        message.replyEmailSent = true;
+        message.replyEmailError = '';
+        message.replyEmailMessageId = delivery?.messageId || '';
+        message.lastEmailedReplyText = trimmedReply;
+        await message.save();
+
+        return res.json({
+          success: true,
+          emailSent: true,
+          message: 'Reply saved and email sent successfully.',
+          data: message
+        });
+      } catch (smtpError) {
+        message.replyEmailSent = false;
+        message.replyEmailError = smtpError.message || 'SMTP delivery failed.';
+        await message.save();
+
+        return res.status(502).json({
+          success: false,
+          emailSent: false,
+          replySaved: true,
+          message: `Reply saved, but email delivery failed: ${smtpError.message}`,
+          error: smtpError.message,
+          data: message
+        });
+      }
     }
 
+    if (status) message.status = status;
     await message.save();
     return res.json({
       success: true,
-      emailSent,
-      message: emailSent ? 'Reply emailed to student and saved!' : 'Reply saved (SMTP email not sent).',
+      emailSent: false,
+      message: 'Message status updated.',
       data: message
     });
   } catch (error) {
+    console.error('[updateContactMessage Error]:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };

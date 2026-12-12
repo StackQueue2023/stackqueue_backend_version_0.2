@@ -23,6 +23,7 @@ exports.getAllQuestions = async (req, res) => {
     }
     filter.courseId = { $in: validCourseIds };
     filter.isActive = { $ne: false };
+    filter.isArchived = { $ne: true };
 
     if (level) filter.level = Number(level);
     if (category) filter.category = category;

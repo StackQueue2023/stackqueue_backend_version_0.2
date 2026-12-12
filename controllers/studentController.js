@@ -99,6 +99,7 @@ exports.getProgress = async (req, res) => {
     const studentUserId = req.user._id;
     const profile = await StudentProfile.findOne({ userId: studentUserId })
       .populate('enrolledCourseId', 'title slug description icon color durationWeeks totalHours')
+      .populate('enrolledCourses.courseId', 'title slug description icon color durationWeeks totalHours')
       .populate('previousCourses.courseId', 'title slug description icon color durationWeeks totalHours');
 
     const requestedDomain = req.query.domain;
@@ -109,22 +110,51 @@ exports.getProgress = async (req, res) => {
     let isCompletedCourse = false;
 
     if (requestedDomain || requestedCourseId) {
-      const prev = profile?.previousCourses?.find(p => {
-        const pId = p.courseId?._id?.toString() || p.courseId?.toString();
-        if (requestedCourseId && pId === requestedCourseId) return true;
-        if (requestedDomain && p.domain === requestedDomain) return true;
+      const matchedEc = profile?.enrolledCourses?.find(c => {
+        const cId = c.courseId?._id?.toString() || c.courseId?.toString();
+        if (requestedCourseId && cId === requestedCourseId) return true;
+        if (requestedDomain && c.domain === requestedDomain) return true;
         return false;
       });
-      if (prev) {
-        activeDomain = prev.domain;
-        activeCourse = prev.courseId;
-        isCompletedCourse = true;
+      if (matchedEc) {
+        activeDomain = matchedEc.domain;
+        activeCourse = matchedEc.courseId;
+        isCompletedCourse = matchedEc.courseStatus === 'Completed';
+      } else {
+        const prev = profile?.previousCourses?.find(p => {
+          const pId = p.courseId?._id?.toString() || p.courseId?.toString();
+          if (requestedCourseId && pId === requestedCourseId) return true;
+          if (requestedDomain && p.domain === requestedDomain) return true;
+          return false;
+        });
+        if (prev) {
+          activeDomain = prev.domain;
+          activeCourse = prev.courseId;
+          isCompletedCourse = true;
+        }
       }
     }
 
     // Build available courses list for selector
     const availableCourses = [];
-    if (profile?.enrolledCourseId) {
+    const seenIds = new Set();
+    if (Array.isArray(profile?.enrolledCourses) && profile.enrolledCourses.length > 0) {
+      profile.enrolledCourses.forEach(c => {
+        const cid = c.courseId?._id?.toString() || c.courseId?.toString();
+        if (cid && !seenIds.has(cid)) {
+          seenIds.add(cid);
+          availableCourses.push({
+            domain: c.domain,
+            course: c.courseId,
+            courseStatus: c.courseStatus,
+            isCurrent: c.courseStatus !== 'Completed',
+            isCompleted: c.courseStatus === 'Completed'
+          });
+        }
+      });
+    } else if (profile?.enrolledCourseId) {
+      const cid = profile.enrolledCourseId._id?.toString() || profile.enrolledCourseId.toString();
+      seenIds.add(cid);
       availableCourses.push({
         domain: profile.domain,
         course: profile.enrolledCourseId,
@@ -133,11 +163,15 @@ exports.getProgress = async (req, res) => {
     }
     if (Array.isArray(profile?.previousCourses)) {
       profile.previousCourses.forEach(p => {
-        availableCourses.push({
-          domain: p.domain,
-          course: p.courseId,
-          isCompleted: true
-        });
+        const cid = p.courseId?._id?.toString() || p.courseId?.toString();
+        if (cid && !seenIds.has(cid)) {
+          seenIds.add(cid);
+          availableCourses.push({
+            domain: p.domain,
+            course: p.courseId,
+            isCompleted: true
+          });
+        }
       });
     }
 

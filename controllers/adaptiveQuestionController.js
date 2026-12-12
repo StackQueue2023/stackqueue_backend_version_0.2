@@ -733,15 +733,140 @@ exports.adminRunAccuracyTestBattery = async (req, res) => {
  * ADMIN: GET PENDING INSTRUCTOR REVIEWS
  * ─────────────────────────────────────────────────────────────
  */
+/**
+ * Resolve student, course, and question references for submission ledgers
+ * without losing raw IDs when a referenced record is missing.
+ */
+async function enrichSubmissionReferences(submissions = []) {
+  if (!Array.isArray(submissions) || submissions.length === 0) return [];
+
+  const studentIdSet = new Set();
+  const courseIdSet = new Set();
+  const questionIdSet = new Set();
+
+  for (const sub of submissions) {
+    if (sub.studentId) studentIdSet.add(String(sub.studentId));
+    if (sub.courseId) courseIdSet.add(String(sub.courseId));
+    if (sub.questionId) questionIdSet.add(String(sub.questionId));
+  }
+
+  const studentIds = Array.from(studentIdSet);
+  const courseIds = Array.from(courseIdSet);
+  const questionIds = Array.from(questionIdSet);
+
+  const [users, profiles, courses, questions] = await Promise.all([
+    studentIds.length > 0
+      ? User.find({ _id: { $in: studentIds } })
+          .select('name fullName username email studentId rollNumber')
+          .lean()
+      : [],
+    studentIds.length > 0
+      ? StudentProfile.find({
+          $or: [{ userId: { $in: studentIds } }, { _id: { $in: studentIds } }]
+        })
+          .select('userId name fullName studentName email studentId rollNumber')
+          .lean()
+      : [],
+    courseIds.length > 0
+      ? Course.find({ _id: { $in: courseIds } })
+          .select('title domain')
+          .lean()
+      : [],
+    questionIds.length > 0
+      ? InterviewQuestion.find({ _id: { $in: questionIds } })
+          .select('title questionNumber questionType points correctAnswer rubric maxMarks expectedAnswer')
+          .lean()
+      : []
+  ]);
+
+  const userMap = new Map(users.map(u => [String(u._id), u]));
+  const profileByUserIdMap = new Map();
+  const profileByIdMap = new Map();
+  const extraUserIds = [];
+
+  for (const p of profiles) {
+    profileByIdMap.set(String(p._id), p);
+    if (p.userId) {
+      const uid = String(p.userId);
+      profileByUserIdMap.set(uid, p);
+      if (!userMap.has(uid)) extraUserIds.push(uid);
+    }
+  }
+
+  if (extraUserIds.length > 0) {
+    const extraUsers = await User.find({ _id: { $in: extraUserIds } })
+      .select('name fullName username email studentId rollNumber')
+      .lean();
+    for (const u of extraUsers) {
+      userMap.set(String(u._id), u);
+    }
+  }
+
+  const courseMap = new Map(courses.map(c => [String(c._id), c]));
+  const questionMap = new Map(questions.map(q => [String(q._id), q]));
+
+  return submissions.map(sub => {
+    const rawStudentId = sub.studentId ? String(sub.studentId) : null;
+    const rawCourseId = sub.courseId ? String(sub.courseId) : null;
+    const rawQuestionId = sub.questionId ? String(sub.questionId) : null;
+
+    const profileDoc = rawStudentId
+      ? (profileByUserIdMap.get(rawStudentId) || profileByIdMap.get(rawStudentId) || null)
+      : null;
+    const userDoc = rawStudentId
+      ? (userMap.get(rawStudentId) || (profileDoc?.userId ? userMap.get(String(profileDoc.userId)) : null) || null)
+      : null;
+
+    const resolvedName = (
+      userDoc?.name ||
+      userDoc?.fullName ||
+      profileDoc?.fullName ||
+      profileDoc?.name ||
+      profileDoc?.studentName ||
+      userDoc?.username ||
+      ''
+    ).trim();
+    const resolvedEmail = (userDoc?.email || profileDoc?.email || '').trim();
+    const studentRecordFound = Boolean(userDoc || profileDoc) && Boolean(resolvedName || resolvedEmail);
+    const studentName = resolvedName || resolvedEmail || 'Student Record Not Found';
+
+    const courseDoc = rawCourseId ? (courseMap.get(rawCourseId) || null) : null;
+    const questionDoc = rawQuestionId ? (questionMap.get(rawQuestionId) || null) : null;
+
+    return {
+      ...sub,
+      rawStudentId,
+      rawCourseId,
+      rawQuestionId,
+      studentName,
+      studentEmail: resolvedEmail,
+      studentRecordFound,
+      studentId: rawStudentId
+        ? {
+            _id: rawStudentId,
+            name: studentName,
+            email: resolvedEmail,
+            username: userDoc?.username || '',
+            studentId: userDoc?.studentId || profileDoc?.studentId || null,
+            rollNumber: userDoc?.rollNumber || profileDoc?.rollNumber || null,
+            recordFound: studentRecordFound
+          }
+        : null,
+      courseId: courseDoc,
+      questionId: questionDoc
+    };
+  });
+}
+
 exports.adminGetPendingReviews = async (req, res) => {
   try {
-    const pendingSubmissions = await AdaptiveQuestionSubmission.find({
+    const rawPendingSubmissions = await AdaptiveQuestionSubmission.find({
       evaluationStatus: 'Instructor Review Required'
     })
-      .populate('studentId', 'name email rollNumber')
-      .populate('questionId', 'title questionNumber courseId rubric maxMarks expectedAnswer')
       .sort({ updatedAt: -1 })
       .lean();
+
+    const pendingSubmissions = await enrichSubmissionReferences(rawPendingSubmissions);
 
     return res.json({
       success: true,
@@ -1098,13 +1223,12 @@ exports.adminGetStudentResults = async (req, res) => {
     if (questionId) filter.questionId = questionId;
     if (studentId) filter.studentId = studentId;
 
-    const submissions = await AdaptiveQuestionSubmission.find(filter)
-      .populate('studentId', 'name email username studentId')
-      .populate('courseId', 'title domain')
-      .populate('questionId', 'title questionNumber questionType points correctAnswer')
+    const rawSubmissions = await AdaptiveQuestionSubmission.find(filter)
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
+
+    const submissions = await enrichSubmissionReferences(rawSubmissions);
 
     const totalSubmissions = await AdaptiveQuestionSubmission.countDocuments(filter);
     const correctCount = await AdaptiveQuestionSubmission.countDocuments({ ...filter, isCorrect: true });

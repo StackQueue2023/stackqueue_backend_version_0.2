@@ -417,12 +417,33 @@ exports.sendEnquiryNotificationToAdmin = async ({ name, email, phone, subject, e
 };
 
 exports.sendEnquiryReplyToStudent = async ({ toEmail, studentName, subject, originalMessage, adminReply }) => {
-  const user = process.env.SMTP_USER || 'stackqueue2023@gmail.com';
+  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+  const port = parseInt(process.env.SMTP_PORT || '587', 10);
+  const user = process.env.SMTP_USER || '';
   const pass = process.env.SMTP_PASS || '';
+  const fromAddress = process.env.SMTP_FROM || user;
+  const fromName = process.env.SMTP_FROM_NAME || APP_NAME;
 
-  if (!pass || !toEmail) {
-    console.warn('[Enquiry Student Reply] Missing SMTP_PASS or recipient email.');
-    return false;
+  if (!user || !pass) {
+    const errMsg = 'SMTP credentials (SMTP_USER / SMTP_PASS) are not configured on the server.';
+    console.error(`[Enquiry Student Reply Error] ${errMsg} (host=${host}, port=${port})`);
+    throw new Error(errMsg);
+  }
+
+  if (!toEmail || !String(toEmail).trim()) {
+    const errMsg = 'Enquiry recipient email address is missing.';
+    console.error(`[Enquiry Student Reply Error] ${errMsg}`);
+    throw new Error(errMsg);
+  }
+
+  const cleanRecipient = String(toEmail).trim().toLowerCase();
+  const activeTransporter = createTransporter();
+
+  try {
+    await activeTransporter.verify();
+  } catch (verifyErr) {
+    console.error(`[Enquiry Student Reply Error] SMTP verify failed (${host}:${port}):`, verifyErr.message);
+    throw new Error(`SMTP connection failed (${host}:${port}): ${verifyErr.message}`);
   }
 
   const mailSubject = `Re: ${subject || 'Your STACK QUEUE Enquiry'}`;
@@ -448,17 +469,21 @@ exports.sendEnquiryReplyToStudent = async ({ toEmail, studentName, subject, orig
   `;
 
   try {
-    await transporter.sendMail({
-      from: { name: APP_NAME, address: user },
-      to: toEmail.trim().toLowerCase(),
+    const info = await activeTransporter.sendMail({
+      from: { name: fromName, address: fromAddress },
+      to: cleanRecipient,
+      replyTo: fromAddress,
       subject: mailSubject,
       html
     });
-    console.log(`[Enquiry Student Reply] Sent email reply to ${toEmail}`);
-    return true;
+    if (info.rejected && info.rejected.length > 0) {
+      throw new Error(`SMTP server rejected recipient: ${info.rejected.join(', ')}`);
+    }
+    console.log(`[Enquiry Student Reply] Sent email reply to ${cleanRecipient} (messageId=${info.messageId})`);
+    return { success: true, messageId: info.messageId || '' };
   } catch (error) {
-    console.error(`[Enquiry Student Reply Error]:`, error.message);
-    return false;
+    console.error(`[Enquiry Student Reply Error] Failed sending to ${cleanRecipient}:`, error.code || '', error.message);
+    throw new Error(error.message || 'SMTP sendMail failed.');
   }
 };
 

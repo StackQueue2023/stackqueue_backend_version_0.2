@@ -5,6 +5,7 @@ const StudentProfile = require('../models/StudentProfile');
 const Course = require('../models/Course');
 const InternshipBatch = require('../models/InternshipBatch');
 const InternshipStudent = require('../models/InternshipStudent');
+const InternshipSheetImport = require('../models/InternshipSheetImport');
 const InternshipModule = require('../models/InternshipModule');
 const InternshipQuestion = require('../models/InternshipQuestion');
 const InternshipProgress = require('../models/InternshipProgress');
@@ -16,7 +17,10 @@ const {
   getNextBatchSequenceForCourse,
   withCourseBatchLock,
   isDateLikeValue,
-  escapeRegex
+  escapeRegex,
+  buildBatchGroupKey,
+  groupStudentsByCollegeAndCourse,
+  createBatchWiseGoogleSheet
 } = require('../services/googleSheetsService');
 const {
   processInternshipPdfAndGenerateDayWise,
@@ -138,8 +142,24 @@ exports.confirmAndImportBatch = async (req, res) => {
       });
     }
 
-    // Re-verify and parse sheet to guarantee data authenticity
-    const sheetData = await previewGoogleSheet(googleSheetUrl, { courseOverride: customCourseName });
+    // Use validated preview students directly when provided to avoid a redundant 4s+ Google Sheet re-fetch; otherwise fetch from sheet
+    let sheetData;
+    const hasClientStudents = Array.isArray(previewEdits) && previewEdits.some(s => s?.email && s?.studentName);
+    if (hasClientStudents) {
+      const cleanPreview = previewEdits.filter(s => s?.email && s?.isValid !== false);
+      sheetData = {
+        students: cleanPreview.map(s => ({ ...s, isValid: true })),
+        detectedCourse: customCourseName || cleanPreview[0]?.courseName || '',
+        detectedDuration: cleanPreview[0]?.duration || '',
+        detectedStartDate: cleanPreview[0]?.internshipStartDate || '',
+        detectedEndDate: cleanPreview[0]?.internshipEndDate || '',
+        detectedInternshipDomain: cleanPreview[0]?.internshipDomain || '',
+        totalRows: previewEdits.length,
+        duplicateCount: 0
+      };
+    } else {
+      sheetData = await previewGoogleSheet(googleSheetUrl, { courseOverride: customCourseName });
+    }
     const validStudents = sheetData.students.filter(s => s.isValid);
 
     if (validStudents.length === 0) {
@@ -168,322 +188,485 @@ exports.confirmAndImportBatch = async (req, res) => {
     }
 
     const { sheetId } = parseGoogleSheetUrl(googleSheetUrl);
-    const matchedCourse = await Course.findOne({
-      title: { $regex: new RegExp(`^${escapeRegex(courseName)}$`, 'i') }
-    }).select('_id title').lean();
 
-    // Serialize batch creation per course to prevent duplicate batch numbers during concurrent imports
-    const result = await withCourseBatchLock(courseName, async () => {
-      let createdBatchId = null;
-      const createdStudentIds = [];
-
-      try {
-        // Check if a batch already exists for this exact Google Sheet + Course (prevent duplicate batch on re-import)
-        let batch = await InternshipBatch.findOne({
-          googleSheetId: sheetId,
-          courseName: { $regex: new RegExp(`^${escapeRegex(courseName)}$`, 'i') }
-        });
-
-        const uniqueColleges = Array.from(
-          new Set(validStudents.map(s => (s.college || '').trim()).filter(Boolean))
-        );
-        const primaryCollege = sheetData.detectedCollegeName || uniqueColleges[0] || 'Not Available';
-        const sampleFee = validStudents.find((s) => s.fee !== undefined && s.fee !== null && !Number.isNaN(Number(s.fee)))?.fee;
-        const feePerStudent = sampleFee !== undefined ? Number(sampleFee) : 1200;
-        const ALLOWED_BATCH_DURATIONS = ['15 Days', '1 Month'];
-        const trimmedCustomDur = customDuration ? String(customDuration).trim() : '';
-        if (trimmedCustomDur && !ALLOWED_BATCH_DURATIONS.includes(trimmedCustomDur)) {
-          throw new Error("Internship duration must be either '15 Days' or '1 Month'.");
-        }
-        const detectedDur = sheetData.detectedDuration ? String(sheetData.detectedDuration).trim() : '';
-        const durationVal = trimmedCustomDur || (ALLOWED_BATCH_DURATIONS.includes(detectedDur) ? detectedDur : '15 Days');
-        const resolvedTotalDays = durationVal === '1 Month' ? 30 : 15;
-
-        if (!batch) {
-          const { batchSequence, batchName: generatedBatchName } = await getNextBatchSequenceForCourse(courseName);
-          const batchCode = await generateNextBatchCode(courseName);
-          const safeCustomBatch = customBatchName && !isDateLikeValue(customBatchName) ? customBatchName.trim() : '';
-
-          batch = await InternshipBatch.create({
-            batchName: safeCustomBatch || generatedBatchName,
-            batchCode,
-            batchSequence,
-            courseName,
-            courseId: matchedCourse?._id || null,
-            internshipDomain: sheetData.detectedInternshipDomain || '',
-            collegeName: primaryCollege,
-            duration: durationVal,
-            internshipStartDate: sheetData.detectedStartDate || '',
-            internshipEndDate: sheetData.detectedEndDate || '',
-            feePerStudent,
-            googleSheetUrl: googleSheetUrl.trim(),
-            googleSheetId: sheetId,
-            totalDays: resolvedTotalDays,
-            status: 'active',
-            importHistory: []
-          });
-          createdBatchId = batch._id;
-        } else {
-          const existingCount = await InternshipStudent.countDocuments({ batchId: batch._id });
-          const hasStandardName = batch.batchName && /\bInternship Batch\s+\d+\s*$/i.test(batch.batchName);
-          if (customBatchName && !isDateLikeValue(customBatchName)) {
-            batch.batchName = customBatchName.trim();
-          } else if (existingCount === 0 && !hasStandardName) {
-            const { batchSequence, batchName: generatedBatchName } = await getNextBatchSequenceForCourse(courseName);
-            batch.batchName = generatedBatchName;
-            batch.batchSequence = batchSequence;
-          }
-          batch.courseName = courseName;
-          if (durationVal) batch.duration = durationVal;
-          if (sheetData.detectedStartDate) batch.internshipStartDate = sheetData.detectedStartDate;
-          if (sheetData.detectedEndDate) batch.internshipEndDate = sheetData.detectedEndDate;
-          if (sheetData.detectedInternshipDomain) batch.internshipDomain = sheetData.detectedInternshipDomain;
-          if (primaryCollege && primaryCollege !== 'Not Available' && !batch.collegeName) batch.collegeName = primaryCollege;
-          if (feePerStudent !== null && (batch.feePerStudent === null || existingCount === 0)) batch.feePerStudent = feePerStudent;
-        }
-
-        let sequentialCounter = (await InternshipStudent.countDocuments({
-          courseName: { $regex: new RegExp(`^${escapeRegex(courseName)}$`, 'i') }
-        })) + 1;
-
-        const studentUserIds = new Set((batch.studentIds || []).map(id => String(id)));
-        const registeredAccounts = [];
-        let totalNewCount = 0;
-        let totalUpdatedCount = 0;
-
-        for (const student of validStudents) {
-          const emailLower = student.email.toLowerCase().trim();
-          const inlineEdit = editByEmail.get(emailLower);
-
-          const effectiveName = (inlineEdit?.studentName || student.studentName || '').trim();
-          const effectiveCollege = (inlineEdit?.collegeName || inlineEdit?.college || student.college || '').trim();
-          const effectiveCourse = (inlineEdit?.courseName && !isDateLikeValue(inlineEdit.courseName) ? inlineEdit.courseName.trim() : courseName);
-
-          let user = await User.findOne({ email: emailLower });
-          let temporaryPasswordPlain = null;
-          let existingUsername = undefined;
-
-          if (!user) {
-            temporaryPasswordPlain = generateSecureTemporaryPassword(12);
-            const salt = await bcrypt.genSalt(10);
-            const hashedPassword = await bcrypt.hash(temporaryPasswordPlain, salt);
-
-            user = await User.create({
-              name: effectiveName,
-              email: emailLower,
-              password: hashedPassword,
-              role: 'student',
-              studentType: 'INTERNSHIP',
-              studentCategory: 'REGULAR',
-              avatar: 'avatar-cyber-1'
-            });
-
-            await StudentProfile.create({
-              userId: user._id,
-              studentType: 'INTERNSHIP',
-              phone: student.phone || '',
-              college: effectiveCollege === 'Not Available' ? '' : effectiveCollege,
-              branch: student.department || student.academicDegree || '',
-              currentDomain: student.internshipDomain || effectiveCourse,
-              enrolledCourses: []
-            }).catch(() => {});
-
-            totalNewCount++;
-          } else {
-            existingUsername = user.username || undefined;
-            if (user.studentType !== 'BOTH' && user.studentType !== 'INTERNSHIP') {
-              user.studentType = user.studentType === 'LMS' ? 'BOTH' : 'INTERNSHIP';
-              await user.save();
-            }
-            totalUpdatedCount++;
-          }
-
-          studentUserIds.add(String(user._id));
-
-          const existingStudent = await InternshipStudent.findOne({ batchId: batch._id, email: emailLower });
-          const fee = inlineEdit?.fee !== undefined && inlineEdit?.fee !== ''
-            ? Number(inlineEdit.fee) || 0
-            : (student.fee !== undefined && student.fee !== null ? Number(student.fee) : (batch.feePerStudent ?? 1200));
-
-          let paid = fee;
-          let paymentStatus = 'Fully Paid';
-
-          if (inlineEdit?.displayPaymentStatus || inlineEdit?.paymentStatus) {
-            const reqStat = inlineEdit.displayPaymentStatus || inlineEdit.paymentStatus;
-            if (reqStat === 'Paid' || reqStat === 'Fully Paid') {
-              paymentStatus = 'Fully Paid';
-              paid = fee;
-            } else if (reqStat === 'Partially Paid') {
-              paymentStatus = 'Partially Paid';
-              paid = Number(student.paidAmount) || 0;
-            } else {
-              paymentStatus = 'Unpaid';
-              paid = 0;
-            }
-          } else if (existingStudent) {
-            // Preserve manually edited payment status for existing student records
-            paymentStatus = existingStudent.paymentStatus || 'Fully Paid';
-            paid = existingStudent.paidAmount ?? (paymentStatus === 'Fully Paid' ? fee : 0);
-          } else {
-            // Newly imported students default to Paid (Fully Paid)
-            paymentStatus = student.paymentStatus && student.paymentStatus !== 'Unpaid' ? student.paymentStatus : 'Fully Paid';
-            paid = paymentStatus === 'Fully Paid' ? fee : (Number(student.paidAmount) || 0);
-          }
-          const pending = Math.max(0, fee - paid);
-
-          const activationToken = existingStudent?.activationToken || crypto.randomBytes(16).toString('hex');
-
-          const studentDoc = await InternshipStudent.findOneAndUpdate(
-            { batchId: batch._id, email: emailLower },
-            {
-              userId: user._id,
-              batchId: batch._id,
-              batchCode: batch.batchCode,
-              batchName: batch.batchName,
-              courseName: effectiveCourse,
-              courseId: matchedCourse?._id || null,
-              internshipDomain: student.internshipDomain || '',
-              studentName: effectiveName,
-              ...(existingUsername ? { username: existingUsername } : {}),
-              email: emailLower,
-              phone: student.phone || '',
-              college: effectiveCollege === 'Not Available' ? '' : effectiveCollege,
-              department: student.department || student.academicDegree || '',
-              academicYear: student.academicYear || '',
-              academicDegree: student.academicDegree || '',
-              registerNumber: student.registerNumber || '',
-              photo: student.photo || '',
-              internshipStartDate: student.internshipStartDate || batch.internshipStartDate || '',
-              internshipEndDate: student.internshipEndDate || batch.internshipEndDate || '',
-              preferredTimings: student.preferredTimings || '',
-              internshipMode: student.internshipMode || '',
-              paymentScreenshot: student.paymentScreenshot || '',
-              sheetTimestamp: student.sheetTimestamp || '',
-              fee,
-              paidAmount: paid,
-              pendingAmount: pending,
-              paymentStatus,
-              paymentMode: student.paymentMode || 'Standard',
-              transactionRef: student.transactionRef || '',
-              paymentDate: student.paymentDate ? new Date(student.paymentDate) : (paid > 0 ? new Date() : null),
-              activationToken,
-              isActivated: !temporaryPasswordPlain
-            },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          );
-
-          if (!existingStudent) {
-            createdStudentIds.push(studentDoc._id);
-          }
-
-          registeredAccounts.push({
-            studentId: String(studentDoc._id),
-            studentName: studentDoc.studentName,
-            name: studentDoc.studentName,
-            email: studentDoc.email,
-            college: studentDoc.college,
-            collegeName: studentDoc.college,
-            courseName: studentDoc.courseName,
-            batchId: String(batch._id),
-            batchName: batch.batchName,
-            batchCode: batch.batchCode,
-            fee: studentDoc.fee,
-            paymentStatus: studentDoc.paymentStatus,
-            displayPaymentStatus: studentDoc.paymentStatus === 'Fully Paid' ? 'Paid' : studentDoc.paymentStatus,
-            temporaryPassword: temporaryPasswordPlain
-          });
-        }
-
-        const batchStudents = await InternshipStudent.find({ batchId: batch._id }).lean();
-        batch.studentIds = Array.from(studentUserIds);
-        batch.totalStudents = batchStudents.length;
-        batch.totalExpectedFees = batchStudents.reduce((sum, s) => sum + (s.fee || 0), 0);
-        batch.totalCollectedFees = batchStudents.reduce((sum, s) => sum + (s.paidAmount || 0), 0);
-        batch.totalPendingFees = batchStudents.reduce((sum, s) => sum + (s.pendingAmount || 0), 0);
-        batch.fullyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Fully Paid').length;
-        batch.partiallyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Partially Paid').length;
-        batch.unpaidCount = batchStudents.filter(s => s.paymentStatus === 'Unpaid').length;
-        batch.importHistory.push({
-          importedAt: new Date(),
-          rowsCount: validStudents.length,
-          newStudentsCount: totalNewCount,
-          existingUpdatedCount: totalUpdatedCount,
-          googleSheetUrl: googleSheetUrl.trim()
-        });
-        await batch.save();
-
-        // Step 5: Verify batch creation and actual student insertion before returning success
-        const verifiedBatchExists = await InternshipBatch.exists({ _id: batch._id });
-        const verifiedStudentCount = await InternshipStudent.countDocuments({ batchId: batch._id });
-        if (!verifiedBatchExists || verifiedStudentCount === 0 || registeredAccounts.length === 0) {
-          throw new Error('Verification failed: Batch or student records were not persisted to the database.');
-        }
-
-        return {
-          batch,
-          registeredAccounts,
-          totalNewCount,
-          totalUpdatedCount,
-          totalFeeAmount: batch.totalExpectedFees
-        };
-      } catch (innerErr) {
-        // Rollback incomplete batch & student records on failure
-        if (createdStudentIds.length > 0) {
-          await InternshipStudent.deleteMany({ _id: { $in: createdStudentIds } }).catch(() => {});
-        }
-        if (createdBatchId) {
-          await InternshipBatch.deleteOne({ _id: createdBatchId }).catch(() => {});
-        }
-        throw innerErr;
-      }
+    // Apply inline edits to validStudents before grouping by College Name + Course Name
+    const normalizedValidStudents = validStudents.map(student => {
+      const emailLower = student.email.toLowerCase().trim();
+      const inlineEdit = editByEmail.get(emailLower);
+      const effectiveName = (inlineEdit?.studentName || student.studentName || '').trim();
+      const effectiveCollege = (inlineEdit?.collegeName || inlineEdit?.college || student.collegeName || student.college || '').trim() || 'Not Available';
+      const rawCourse = inlineEdit?.courseName && !isDateLikeValue(inlineEdit.courseName)
+        ? inlineEdit.courseName.trim()
+        : (student.courseName && !isDateLikeValue(student.courseName) ? student.courseName.trim() : courseName);
+      return {
+        ...student,
+        studentName: effectiveName,
+        college: effectiveCollege,
+        collegeName: effectiveCollege,
+        courseName: rawCourse,
+        inlineEdit
+      };
     });
 
-    const { batch, registeredAccounts, totalNewCount, totalUpdatedCount, totalFeeAmount } = result;
+    // Group ALL students by normalized College Name + Course Name (+ optional batchSession)
+    const studentGroups = groupStudentsByCollegeAndCourse(normalizedValidStudents, courseName);
 
-    // Record import into Active SheetTrackingSession if tracking is active
-    try {
-      const SheetTrackingSession = require('../models/SheetTrackingSession');
-      const activeSession = await SheetTrackingSession.findOne({ status: 'Active' }).sort({ startedAt: -1 });
-      if (activeSession) {
-        const existingIdSet = new Set((activeSession.batchIds || []).map((id) => String(id)));
-        existingIdSet.add(String(batch._id));
-        activeSession.batchIds = Array.from(existingIdSet);
-        activeSession.imports.push({
-          sheetUrl: googleSheetUrl.trim(),
-          sheetId,
-          sheetTitle: batch.batchName || courseName || 'Google Sheet',
-          importedAt: new Date(),
-          totalRows: sheetData.totalRows || validStudents.length,
-          newRecords: totalNewCount,
-          updatedRecords: totalUpdatedCount,
-          duplicatesPrevented: sheetData.duplicateCount || 0,
-          skippedRecords: Math.max(0, (sheetData.totalRows || validStudents.length) - validStudents.length),
-          status: 'Success',
-          batchIds: [batch._id]
-        });
-        await activeSession.save();
-      }
-    } catch (trackErr) {
-      console.warn('[SheetTracking Hook Warning]:', trackErr.message);
+    // Check if an import for this exact source Google Sheet already completed
+    const existingImportRecord = await InternshipSheetImport.findOne({
+      sourceSheetId: sheetId,
+      importStatus: 'Completed'
+    }).sort({ createdAt: -1 });
+
+    const ALLOWED_BATCH_DURATIONS = ['15 Days', '1 Month'];
+    const trimmedCustomDur = customDuration ? String(customDuration).trim() : '';
+    if (trimmedCustomDur && !ALLOWED_BATCH_DURATIONS.includes(trimmedCustomDur)) {
+      return res.status(400).json({
+        success: false,
+        message: "Internship duration must be either '15 Days' or '1 Month'."
+      });
     }
+    const detectedDur = sheetData.detectedDuration ? String(sheetData.detectedDuration).trim() : '';
+    const durationVal = trimmedCustomDur || (ALLOWED_BATCH_DURATIONS.includes(detectedDur) ? detectedDur : '15 Days');
+    const resolvedTotalDays = durationVal === '1 Month' ? 30 : 15;
 
-    return res.status(200).json({
-      success: true,
-      message: `Internship Batch Registered Successfully!`,
-      batch,
-      batches: [batch],
-      students: registeredAccounts,
-      registeredCount: registeredAccounts.length,
-      totalFeeAmount,
-      newCount: totalNewCount,
-      updatedCount: totalUpdatedCount
-    });
+    const createdBatchIds = [];
+    const createdStudentIds = [];
+    const allBatches = [];
+    const allRegisteredAccounts = [];
+    let totalNewCount = 0;
+    let totalUpdatedCount = 0;
+
+    try {
+      for (const group of studentGroups) {
+        const grpCourseName = group.courseName;
+        const grpCollegeName = group.collegeName;
+        const grpKey = group.groupKey;
+        const matchedCourse = await Course.findOne({
+          title: { $regex: new RegExp(`^${escapeRegex(grpCourseName)}$`, 'i') }
+        }).select('_id title').lean();
+
+        const groupResult = await withCourseBatchLock(`${grpCourseName}::${grpCollegeName}`, async () => {
+          // Find existing batch by (googleSheetId + groupKey) OR legacy (googleSheetId + courseName + collegeName)
+          let batch = await InternshipBatch.findOne({
+            googleSheetId: sheetId,
+            $or: [
+              { groupKey: grpKey },
+              {
+                courseName: { $regex: new RegExp(`^${escapeRegex(grpCourseName)}$`, 'i') },
+                collegeName: { $regex: new RegExp(`^${escapeRegex(grpCollegeName)}$`, 'i') }
+              }
+            ]
+          });
+
+          const sampleFee = group.students.find((s) => s.fee !== undefined && s.fee !== null && !Number.isNaN(Number(s.fee)))?.fee;
+          const feePerStudent = sampleFee !== undefined ? Number(sampleFee) : 1200;
+
+          if (!batch) {
+            const { batchSequence, batchName: generatedBatchName } = await getNextBatchSequenceForCourse(grpCourseName);
+            const batchCode = await generateNextBatchCode(grpCourseName);
+            const safeCustomBatch = studentGroups.length === 1 && customBatchName && !isDateLikeValue(customBatchName)
+              ? customBatchName.trim()
+              : '';
+
+            batch = await InternshipBatch.create({
+              batchName: safeCustomBatch || generatedBatchName,
+              batchCode,
+              batchSequence,
+              courseName: grpCourseName,
+              courseId: matchedCourse?._id || null,
+              internshipDomain: sheetData.detectedInternshipDomain || '',
+              collegeName: grpCollegeName,
+              batchSession: group.batchSession || '',
+              groupKey: grpKey,
+              duration: durationVal,
+              internshipStartDate: sheetData.detectedStartDate || '',
+              internshipEndDate: sheetData.detectedEndDate || '',
+              feePerStudent,
+              googleSheetUrl: googleSheetUrl.trim(),
+              googleSheetId: sheetId,
+              totalDays: resolvedTotalDays,
+              status: 'active',
+              importHistory: []
+            });
+            createdBatchIds.push(batch._id);
+          } else {
+            batch.groupKey = grpKey;
+            batch.batchSession = group.batchSession || batch.batchSession || '';
+            batch.courseName = grpCourseName;
+            if (grpCollegeName && grpCollegeName !== 'Not Available') batch.collegeName = grpCollegeName;
+            if (durationVal) batch.duration = durationVal;
+            if (sheetData.detectedStartDate) batch.internshipStartDate = sheetData.detectedStartDate;
+            if (sheetData.detectedEndDate) batch.internshipEndDate = sheetData.detectedEndDate;
+            if (sheetData.detectedInternshipDomain) batch.internshipDomain = sheetData.detectedInternshipDomain;
+          }
+
+          const studentUserIds = new Set((batch.studentIds || []).map(id => String(id)));
+          const grpRegistered = [];
+          let grpNewCount = 0;
+          let grpUpdatedCount = 0;
+
+          const groupEmails = group.students.map(s => s.email.toLowerCase().trim());
+          const [existingUsersList, existingIntStudentsList] = await Promise.all([
+            User.find({ email: { $in: groupEmails } }),
+            InternshipStudent.find({ batchId: batch._id, email: { $in: groupEmails } }).lean()
+          ]);
+          const userByEmail = new Map(existingUsersList.map(u => [u.email.toLowerCase(), u]));
+          const intStudentByEmail = new Map(existingIntStudentsList.map(s => [s.email.toLowerCase(), s]));
+
+          for (const student of group.students) {
+            const emailLower = student.email.toLowerCase().trim();
+            const inlineEdit = student.inlineEdit;
+            const effectiveName = student.studentName;
+            const effectiveCollege = grpCollegeName;
+            const effectiveCourse = grpCourseName;
+
+            let user = userByEmail.get(emailLower) || null;
+            let temporaryPasswordPlain = null;
+            let existingUsername = undefined;
+
+            if (!user) {
+              temporaryPasswordPlain = generateSecureTemporaryPassword(12);
+              const hashedPassword = await bcrypt.hash(temporaryPasswordPlain, 8);
+
+              user = await User.create({
+                name: effectiveName,
+                email: emailLower,
+                password: hashedPassword,
+                role: 'student',
+                studentType: 'INTERNSHIP',
+                studentCategory: 'REGULAR',
+                avatar: 'avatar-cyber-1'
+              });
+              userByEmail.set(emailLower, user);
+
+              await StudentProfile.create({
+                userId: user._id,
+                studentType: 'INTERNSHIP',
+                phone: student.phone || '',
+                college: effectiveCollege === 'Not Available' ? '' : effectiveCollege,
+                branch: student.department || student.academicDegree || '',
+                currentDomain: student.internshipDomain || effectiveCourse,
+                enrolledCourses: []
+              }).catch(() => {});
+
+              grpNewCount++;
+            } else {
+              existingUsername = user.username || undefined;
+              if (user.studentType !== 'BOTH' && user.studentType !== 'INTERNSHIP') {
+                user.studentType = user.studentType === 'LMS' ? 'BOTH' : 'INTERNSHIP';
+                await user.save();
+              }
+              grpUpdatedCount++;
+            }
+
+            studentUserIds.add(String(user._id));
+
+            const existingStudent = intStudentByEmail.get(emailLower) || null;
+            const fee = inlineEdit?.fee !== undefined && inlineEdit?.fee !== ''
+              ? Number(inlineEdit.fee) || 0
+              : (student.fee !== undefined && student.fee !== null ? Number(student.fee) : (batch.feePerStudent ?? 1200));
+
+            let paid = fee;
+            let paymentStatus = 'Fully Paid';
+
+            if (inlineEdit?.displayPaymentStatus || inlineEdit?.paymentStatus) {
+              const reqStat = inlineEdit.displayPaymentStatus || inlineEdit.paymentStatus;
+              if (reqStat === 'Paid' || reqStat === 'Fully Paid') {
+                paymentStatus = 'Fully Paid';
+                paid = fee;
+              } else if (reqStat === 'Partially Paid') {
+                paymentStatus = 'Partially Paid';
+                paid = Number(student.paidAmount) || 0;
+              } else {
+                paymentStatus = 'Unpaid';
+                paid = 0;
+              }
+            } else if (existingStudent) {
+              paymentStatus = existingStudent.paymentStatus || 'Fully Paid';
+              paid = existingStudent.paidAmount ?? (paymentStatus === 'Fully Paid' ? fee : 0);
+            } else {
+              paymentStatus = student.paymentStatus && student.paymentStatus !== 'Unpaid' ? student.paymentStatus : 'Fully Paid';
+              paid = paymentStatus === 'Fully Paid' ? fee : (Number(student.paidAmount) || 0);
+            }
+            const pending = Math.max(0, fee - paid);
+
+            const activationToken = existingStudent?.activationToken || crypto.randomBytes(16).toString('hex');
+
+            const studentDoc = await InternshipStudent.findOneAndUpdate(
+              { batchId: batch._id, email: emailLower },
+              {
+                userId: user._id,
+                batchId: batch._id,
+                batchCode: batch.batchCode,
+                batchName: batch.batchName,
+                courseName: effectiveCourse,
+                courseId: matchedCourse?._id || null,
+                internshipDomain: student.internshipDomain || '',
+                studentName: effectiveName,
+                ...(existingUsername ? { username: existingUsername } : {}),
+                email: emailLower,
+                phone: student.phone || '',
+                college: effectiveCollege === 'Not Available' ? '' : effectiveCollege,
+                department: student.department || student.academicDegree || '',
+                academicYear: student.academicYear || '',
+                academicDegree: student.academicDegree || '',
+                registerNumber: student.registerNumber || '',
+                photo: student.photo || '',
+                internshipStartDate: student.internshipStartDate || batch.internshipStartDate || '',
+                internshipEndDate: student.internshipEndDate || batch.internshipEndDate || '',
+                preferredTimings: student.preferredTimings || '',
+                internshipMode: student.internshipMode || '',
+                paymentScreenshot: student.paymentScreenshot || '',
+                sheetTimestamp: student.sheetTimestamp || '',
+                fee,
+                paidAmount: paid,
+                pendingAmount: pending,
+                paymentStatus,
+                paymentMode: student.paymentMode || 'Standard',
+                transactionRef: student.transactionRef || '',
+                paymentDate: student.paymentDate ? new Date(student.paymentDate) : (paid > 0 ? new Date() : null),
+                activationToken,
+                isActivated: !temporaryPasswordPlain
+              },
+              { upsert: true, new: true, setDefaultsOnInsert: true }
+            );
+
+            if (!existingStudent) {
+              createdStudentIds.push(studentDoc._id);
+            }
+
+            grpRegistered.push({
+              studentId: String(studentDoc._id),
+              studentName: studentDoc.studentName,
+              name: studentDoc.studentName,
+              email: studentDoc.email,
+              college: studentDoc.college,
+              collegeName: studentDoc.college,
+              courseName: studentDoc.courseName,
+              batchId: String(batch._id),
+              batchName: batch.batchName,
+              batchCode: batch.batchCode,
+              fee: studentDoc.fee,
+              paymentStatus: studentDoc.paymentStatus,
+              displayPaymentStatus: studentDoc.paymentStatus === 'Fully Paid' ? 'Paid' : studentDoc.paymentStatus,
+              temporaryPassword: temporaryPasswordPlain
+            });
+          }
+
+          const batchStudents = await InternshipStudent.find({ batchId: batch._id }).lean();
+          batch.studentIds = Array.from(studentUserIds);
+          batch.totalStudents = batchStudents.length;
+          batch.totalExpectedFees = batchStudents.reduce((sum, s) => sum + (s.fee || 0), 0);
+          batch.totalCollectedFees = batchStudents.reduce((sum, s) => sum + (s.paidAmount || 0), 0);
+          batch.totalPendingFees = batchStudents.reduce((sum, s) => sum + (s.pendingAmount || 0), 0);
+          batch.fullyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Fully Paid').length;
+          batch.partiallyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Partially Paid').length;
+          batch.unpaidCount = batchStudents.filter(s => s.paymentStatus === 'Unpaid').length;
+          batch.importHistory.push({
+            importedAt: new Date(),
+            rowsCount: group.students.length,
+            newStudentsCount: grpNewCount,
+            existingUpdatedCount: grpUpdatedCount,
+            googleSheetUrl: googleSheetUrl.trim()
+          });
+          await batch.save();
+
+          const verifiedBatchExists = await InternshipBatch.exists({ _id: batch._id });
+          const verifiedStudentCount = await InternshipStudent.countDocuments({ batchId: batch._id });
+          if (!verifiedBatchExists || verifiedStudentCount === 0 || grpRegistered.length === 0) {
+            throw new Error(`Verification failed for batch ${batch.batchName}: Records were not persisted.`);
+          }
+
+          return {
+            batch,
+            registered: grpRegistered,
+            newCount: grpNewCount,
+            updatedCount: grpUpdatedCount
+          };
+        });
+
+        allBatches.push(groupResult.batch);
+        allRegisteredAccounts.push(...groupResult.registered);
+        totalNewCount += groupResult.newCount;
+        totalUpdatedCount += groupResult.updatedCount;
+      }
+
+      // Create destination Google Sheet with batch-wise tabs if Google Sheets API is configured (reuse if already created for this source)
+      const defaultSheetName = allBatches.length === 1
+        ? `${allBatches[0].courseName} - ${allBatches[0].collegeName}`
+        : `STACK QUEUE Internship Batches (${allBatches.length} Batches)`;
+
+      let generatedSheetUrl = existingImportRecord?.generatedSheetUrl || googleSheetUrl.trim();
+      let generatedSheetId = existingImportRecord?.googleSheetId || sheetId;
+      let sheetMode = existingImportRecord?.sheetMode || 'source_linked';
+      let tabDetails = [];
+
+      if (!existingImportRecord?.generatedSheetUrl || existingImportRecord.sheetMode !== 'api_created') {
+        const apiSheetResult = await createBatchWiseGoogleSheet({
+          sheetName: defaultSheetName,
+          groups: studentGroups.map((g, idx) => ({
+            ...g,
+            students: g.students.map(s => ({ ...s, batchName: allBatches[idx]?.batchName || '' }))
+          }))
+        });
+        if (apiSheetResult.created) {
+          generatedSheetUrl = apiSheetResult.spreadsheetUrl;
+          generatedSheetId = apiSheetResult.spreadsheetId;
+          sheetMode = 'api_created';
+          tabDetails = apiSheetResult.tabDetails || [];
+        }
+      }
+
+      const tabByGroup = new Map(tabDetails.map(t => [t.groupKey, t.tabTitle]));
+      const groupsSummary = studentGroups.map((g, idx) => ({
+        groupKey: g.groupKey,
+        collegeName: g.collegeName,
+        courseName: g.courseName,
+        batchSession: g.batchSession || '',
+        batchId: allBatches[idx]?._id,
+        batchName: allBatches[idx]?.batchName || '',
+        batchCode: allBatches[idx]?.batchCode || '',
+        tabName: tabByGroup.get(g.groupKey) || `${g.collegeName} - ${g.courseName}`,
+        studentCount: g.students.length
+      }));
+
+      let importRecord = existingImportRecord;
+      if (!importRecord) {
+        const importCount = await InternshipSheetImport.countDocuments();
+        const importId = `IMP-${String(importCount + 1).padStart(4, '0')}`;
+        importRecord = await InternshipSheetImport.create({
+          importId,
+          sourceSheetUrl: googleSheetUrl.trim(),
+          sourceSheetId: sheetId,
+          sheetName: defaultSheetName,
+          generatedSheetUrl,
+          googleSheetId: generatedSheetId,
+          sheetMode,
+          batchesCreatedCount: allBatches.length,
+          studentsImportedCount: allRegisteredAccounts.length,
+          batchIds: allBatches.map(b => b._id),
+          groupsSummary,
+          importStatus: 'Completed',
+          createdBy: req.user?._id || null
+        });
+      } else {
+        importRecord.sheetName = defaultSheetName;
+        importRecord.generatedSheetUrl = generatedSheetUrl;
+        importRecord.googleSheetId = generatedSheetId;
+        importRecord.sheetMode = sheetMode;
+        importRecord.batchesCreatedCount = allBatches.length;
+        importRecord.studentsImportedCount = allRegisteredAccounts.length;
+        importRecord.batchIds = allBatches.map(b => b._id);
+        importRecord.groupsSummary = groupsSummary;
+        importRecord.importStatus = 'Completed';
+        importRecord.errorMessage = '';
+        await importRecord.save();
+      }
+
+      // Record import into Active SheetTrackingSession if tracking is active
+      try {
+        const SheetTrackingSession = require('../models/SheetTrackingSession');
+        const activeSession = await SheetTrackingSession.findOne({ status: 'Active' }).sort({ startedAt: -1 });
+        if (activeSession) {
+          const existingIdSet = new Set((activeSession.batchIds || []).map((id) => String(id)));
+          allBatches.forEach(b => existingIdSet.add(String(b._id)));
+          activeSession.batchIds = Array.from(existingIdSet);
+          activeSession.imports.push({
+            sheetUrl: generatedSheetUrl,
+            sheetId: generatedSheetId,
+            sheetTitle: defaultSheetName,
+            importedAt: new Date(),
+            totalRows: sheetData.totalRows || allRegisteredAccounts.length,
+            newRecords: totalNewCount,
+            updatedRecords: totalUpdatedCount,
+            duplicatesPrevented: sheetData.duplicateCount || 0,
+            skippedRecords: Math.max(0, (sheetData.totalRows || allRegisteredAccounts.length) - allRegisteredAccounts.length),
+            status: 'Success',
+            batchIds: allBatches.map(b => b._id)
+          });
+          await activeSession.save();
+        }
+      } catch (trackErr) {
+        console.warn('[SheetTracking Hook Warning]:', trackErr.message);
+      }
+
+      const primaryBatch = allBatches[0];
+      const totalFeeAmount = allBatches.reduce((sum, b) => sum + (b.totalExpectedFees || 0), 0);
+
+      if (res.headersSent) return;
+      return res.status(200).json({
+        success: true,
+        message: 'Internship batches created successfully.',
+        alreadyImported: Boolean(existingImportRecord),
+        importRecord,
+        sheetName: importRecord.sheetName,
+        googleSheetUrl: importRecord.generatedSheetUrl,
+        sourceSheetUrl: importRecord.sourceSheetUrl,
+        googleSheetId: importRecord.googleSheetId,
+        batchesCreatedCount: allBatches.length,
+        studentsImportedCount: allRegisteredAccounts.length,
+        batch: primaryBatch,
+        batches: allBatches,
+        groupsSummary,
+        students: allRegisteredAccounts,
+        registeredCount: allRegisteredAccounts.length,
+        totalFeeAmount,
+        newCount: totalNewCount,
+        updatedCount: totalUpdatedCount
+      });
+    } catch (innerErr) {
+      // Rollback newly created batches & students on failure and record Failed import
+      if (createdStudentIds.length > 0) {
+        await InternshipStudent.deleteMany({ _id: { $in: createdStudentIds } }).catch(() => {});
+      }
+      if (createdBatchIds.length > 0) {
+        await InternshipBatch.deleteMany({ _id: { $in: createdBatchIds } }).catch(() => {});
+      }
+      const importCount = await InternshipSheetImport.countDocuments().catch(() => 0);
+      await InternshipSheetImport.create({
+        importId: `IMP-${String(importCount + 1).padStart(4, '0')}-${Date.now().toString().slice(-4)}`,
+        sourceSheetUrl: googleSheetUrl.trim(),
+        sourceSheetId: sheetId,
+        sheetName: courseName || 'Internship Import',
+        generatedSheetUrl: '',
+        googleSheetId: sheetId,
+        batchesCreatedCount: 0,
+        studentsImportedCount: 0,
+        importStatus: 'Failed',
+        errorMessage: innerErr.message || 'Google Sheet batch creation failed',
+        createdBy: req.user?._id || null
+      }).catch(() => {});
+      throw innerErr;
+    }
   } catch (error) {
     console.error('[Confirm & Import Batch Error]:', error);
+    if (res.headersSent) return;
     return res.status(500).json({
       success: false,
       message: error.message || 'Failed to import and register internship batch.'
     });
+  }
+};
+
+/**
+ * GET /api/internship/sheet-imports
+ * Returns persisted Google Sheet import records (including generated Google Sheet URLs)
+ */
+exports.getSheetImports = async (req, res) => {
+  try {
+    const imports = await InternshipSheetImport.find({})
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    const latestCompleted = imports.find(i => i.importStatus === 'Completed' && i.generatedSheetUrl) || null;
+    return res.json({
+      success: true,
+      imports,
+      latestImport: latestCompleted
+    });
+  } catch (err) {
+    console.error('[getSheetImports Error]:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to load sheet import records' });
   }
 };
 

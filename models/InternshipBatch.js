@@ -35,6 +35,18 @@ const internshipBatchSchema = new mongoose.Schema({
     trim: true,
     default: ''
   },
+  batchSession: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  groupKey: {
+    type: String,
+    trim: true,
+    lowercase: true,
+    default: '',
+    index: true
+  },
   duration: {
     type: String,
     trim: true,

@@ -52,6 +52,22 @@ const contactMessageSchema = new mongoose.Schema({
   },
   repliedAt: {
     type: Date
+  },
+  replyEmailSent: {
+    type: Boolean,
+    default: false
+  },
+  replyEmailError: {
+    type: String,
+    default: ''
+  },
+  replyEmailMessageId: {
+    type: String,
+    default: ''
+  },
+  lastEmailedReplyText: {
+    type: String,
+    default: ''
   }
 }, { timestamps: true });
 

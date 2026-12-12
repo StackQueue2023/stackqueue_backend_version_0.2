@@ -17,6 +17,17 @@ const studentProfileSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'College'
   },
+  studentCollegeId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'College',
+    default: null,
+    index: true
+  },
+  collegeName: {
+    type: String,
+    trim: true,
+    default: ''
+  },
   batchId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Batch'
@@ -112,6 +123,10 @@ const studentProfileSchema = new mongoose.Schema({
     enum: ['Active', 'Course Completed', 'Course Discontinued', 'Completed', 'Discontinued'],
     default: 'Active'
   },
+  discontinuedDate: {
+    type: Date,
+    default: null
+  },
   lastPaymentDate: {
     type: Date
   },
@@ -167,6 +182,30 @@ const studentProfileSchema = new mongoose.Schema({
     completedAt: { type: Date, default: Date.now },
     finalPoints: { type: Number, default: 0 },
     finalProgress: { type: Number, default: 0 }
+  }],
+  enrolledCourses: [{
+    courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', required: true },
+    courseName: { type: String, default: '' },
+    domain: { type: String, lowercase: true, trim: true, default: '' },
+    assignedTutorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch', default: null },
+    enrolledAt: { type: Date, default: Date.now },
+    enrollmentStatus: {
+      type: String,
+      enum: ['Active', 'In Progress', 'Not Started', 'Completed', 'Course Completed', 'Discontinued', 'Course Discontinued'],
+      default: 'Active'
+    },
+    courseStatus: {
+      type: String,
+      enum: ['Not Started', 'In Progress', 'Completed', 'Discontinued'],
+      default: 'Not Started'
+    },
+    progressPercentage: { type: Number, default: 0, min: 0, max: 100 },
+    completedModulesCount: { type: Number, default: 0, min: 0 },
+    totalModulesCount: { type: Number, default: 0, min: 0 },
+    completionDate: { type: Date, default: null },
+    completedAt: { type: Date, default: null },
+    discontinuedDate: { type: Date, default: null }
   }]
 }, { timestamps: true });
 

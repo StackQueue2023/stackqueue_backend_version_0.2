@@ -1169,6 +1169,96 @@ exports.getReceiptDetail = async (req, res) => {
 // 13. ADMIN FEE DASHBOARD & METRICS (Requirement 4)
 // ═══════════════════════════════════════════════════════════════════════════
 // GET /api/payments/admin-fee-dashboard
+/**
+ * Single Source of Truth helper for Course Management LMS student payment state.
+ * Shared by both getAdminFeeDashboard (Course Payment Analytics) and
+ * getCombinedOutstandingPayments (Outstanding Payments) so totals and statuses never diverge.
+ */
+function computeStudentCoursePaymentState({ sp, plansByStudent, instsByPlan, transactions }) {
+  const u = sp.userId;
+  const course = sp.enrolledCourseId;
+  const courseTitle = course ? course.title : 'General Academic Track';
+  const courseDomain = course ? (course.domain || course.category || 'Technical') : 'Technical';
+  const monthlyFee = sp.monthlyFee || 2000;
+
+  const studentPlans = plansByStudent[u._id.toString()] || [];
+  const activeCourseIdStr = course ? course._id.toString() : '';
+  const activeTitleLower = courseTitle.trim().toLowerCase();
+
+  // Match strictly to the active enrolled course; if duplicate plans exist for the same course,
+  // prefer the one with payments or matching sp.totalCourseFee over stale/unused duplicates.
+  const courseMatchingPlans = studentPlans.filter(p =>
+    (activeCourseIdStr && p.courseId && p.courseId.toString() === activeCourseIdStr) ||
+    (activeTitleLower && (p.programName || '').trim().toLowerCase() === activeTitleLower)
+  );
+  const candidatePlans = courseMatchingPlans.length > 0 ? courseMatchingPlans : studentPlans;
+  const plan =
+    candidatePlans.find(p => p.paymentStatus === 'Paid' || p.status === 'Completed' || Number(p.totalPaid || 0) > 0) ||
+    candidatePlans.find(p => sp.totalCourseFee > 0 && Number(p.totalAgreedFee) === Number(sp.totalCourseFee)) ||
+    candidatePlans[0] ||
+    null;
+
+  const studentInsts = plan ? (instsByPlan[plan._id.toString()] || []) : [];
+
+  // Verified transactions strictly for this student's active course / matched feePlan
+  const studentTxns = transactions.filter(t => {
+    if (t.studentId?.toString() !== u._id.toString() || t.status !== 'Verified') return false;
+    if (plan && t.feePlanId) {
+      return t.feePlanId.toString() === plan._id.toString();
+    }
+    if (activeCourseIdStr && t.courseId) {
+      return t.courseId.toString() === activeCourseIdStr;
+    }
+    if (activeTitleLower && t.programName) {
+      return t.programName.trim().toLowerCase() === activeTitleLower;
+    }
+    return true;
+  });
+
+  const sPaid = studentTxns.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+  const expectedTotal = Number(
+    plan?.totalAgreedFee ||
+    sp.totalCourseFee ||
+    course?.totalCourseFee ||
+    monthlyFee * 12
+  );
+  const isMarkedPaid = plan?.paymentStatus === 'Paid' || sp.feePaymentStatus === 'Paid';
+  const effectivePaid = isMarkedPaid ? Math.max(sPaid, expectedTotal) : sPaid;
+  const remainingTotal = isMarkedPaid ? 0 : Math.max(0, expectedTotal - effectivePaid);
+
+  const courseStatus = plan?.courseStatus || sp.enrollmentStatus || 'Active';
+  const isDiscontinued =
+    courseStatus === 'Discontinued' ||
+    courseStatus === 'Course Discontinued' ||
+    plan?.status === 'Discontinued';
+
+  let status = 'Pending';
+  if (effectivePaid >= expectedTotal && expectedTotal > 0) {
+    status = 'Paid';
+  } else if (effectivePaid > 0 && effectivePaid < expectedTotal) {
+    status = 'Partially Paid';
+  } else {
+    status = 'Pending';
+  }
+
+  return {
+    u,
+    course,
+    courseTitle,
+    courseDomain,
+    monthlyFee,
+    plan,
+    studentInsts,
+    studentTxns,
+    expectedTotal,
+    effectivePaid,
+    remainingTotal,
+    status,
+    courseStatus,
+    isDiscontinued
+  };
+}
+
 exports.getAdminFeeDashboard = async (req, res) => {
   try {
     // 1. Strictly separate LMS course students from College Training students
@@ -1205,6 +1295,7 @@ exports.getAdminFeeDashboard = async (req, res) => {
       collegeId: null
     }).populate('userId', 'name email username studentId phone avatar isActive')
       .populate('enrolledCourseId', 'title domain durationWeeks durationText durationValue durationUnit totalHours level')
+      .populate('studentCollegeId', 'name code city')
       .populate('assignedTutorId', 'name email');
 
     // Filter to active, valid LMS users only
@@ -1247,45 +1338,33 @@ exports.getAdminFeeDashboard = async (req, res) => {
 
     const paidStudentsList = [];
     const pendingStudentsList = [];
+    const discontinuedStudentsList = [];
+    const discontinuedStudentsDetails = [];
     const studentTable = [];
 
     for (const sp of eligibleProfiles) {
-      const u = sp.userId;
-      const course = sp.enrolledCourseId;
-      const courseTitle = course ? course.title : 'General Academic Track';
-      const courseDomain = course ? (course.domain || 'Technical') : 'Technical';
-      const monthlyFee = sp.monthlyFee || 2000;
-
-      const studentPlans = plansByStudent[u._id.toString()] || [];
-      const activeCourseIdStr = course ? course._id.toString() : '';
-      const activeTitleLower = courseTitle.trim().toLowerCase();
-      const plan = studentPlans.find(p =>
-        (activeCourseIdStr && p.courseId && p.courseId.toString() === activeCourseIdStr) ||
-        (activeTitleLower && (p.programName || '').trim().toLowerCase() === activeTitleLower)
-      ) || studentPlans.find(p => sp.totalCourseFee > 0 && p.totalAgreedFee === sp.totalCourseFee) || studentPlans[0] || null;
-      const studentInsts = plan ? (instsByPlan[plan._id.toString()] || []) : [];
-
-      // Verified transactions strictly for this student's active course / matched feePlan
-      const studentTxns = transactions.filter(t => {
-        if (t.studentId?.toString() !== u._id.toString() || t.status !== 'Verified') return false;
-        if (plan && t.feePlanId) {
-          return t.feePlanId.toString() === plan._id.toString();
-        }
-        if (activeCourseIdStr && t.courseId) {
-          return t.courseId.toString() === activeCourseIdStr;
-        }
-        if (activeTitleLower && t.programName) {
-          return t.programName.trim().toLowerCase() === activeTitleLower;
-        }
-        return true;
+      const state = computeStudentCoursePaymentState({
+        sp,
+        plansByStudent,
+        instsByPlan,
+        transactions
       });
-      const sPaid = studentTxns.reduce((acc, curr) => acc + (curr.amount || 0), 0);
-
-      // Total expected course fee from eligible LMS enrollment
-      const expectedTotal = plan ? (plan.totalAgreedFee || sp.totalCourseFee || monthlyFee * 12) : (sp.totalCourseFee || monthlyFee * 12);
-      const isMarkedPaid = plan?.paymentStatus === 'Paid' || sp.feePaymentStatus === 'Paid';
-      const effectivePaid = isMarkedPaid ? Math.max(sPaid, expectedTotal) : sPaid;
-      const remainingTotal = isMarkedPaid ? 0 : Math.max(0, expectedTotal - effectivePaid);
+      const {
+        u,
+        course,
+        courseTitle,
+        courseDomain,
+        monthlyFee,
+        plan,
+        studentInsts,
+        studentTxns,
+        expectedTotal,
+        effectivePaid,
+        remainingTotal,
+        status,
+        courseStatus,
+        isDiscontinued
+      } = state;
 
       totalExpectedFees += expectedTotal;
       totalFeesCollected += effectivePaid;
@@ -1294,16 +1373,64 @@ exports.getAdminFeeDashboard = async (req, res) => {
       const pendingInst = studentInsts.find(i => i.status === 'Pending' || i.status === 'Partially Paid' || i.status === 'Unpaid');
       const latestInst = pendingInst || studentInsts[studentInsts.length - 1];
 
-      let status = 'Pending';
-      if (remainingTotal === 0 && expectedTotal > 0) {
-        status = 'Paid';
+      if (isDiscontinued) {
+        discontinuedStudentsList.push(u);
+        const ecMatch = Array.isArray(sp.enrolledCourses)
+          ? sp.enrolledCourses.find(c => c.courseId && course && String(c.courseId) === String(course._id))
+          : null;
+        const discDate = ecMatch?.discontinuedDate || sp.discontinuedDate || plan?.updatedAt || sp.updatedAt || null;
+        discontinuedStudentsDetails.push({
+          userId: u._id,
+          studentName: u.name,
+          studentId: u.studentId || sp.studentId || '—',
+          email: u.email,
+          courseId: course ? course._id : null,
+          courseName: courseTitle,
+          domain: courseDomain,
+          collegeName: sp.studentCollegeId?.name || sp.collegeName || '',
+          batchName: sp.batchId?.name || 'Individual Assignment',
+          totalCourseFee: expectedTotal,
+          totalPaid: effectivePaid,
+          remainingBalance: remainingTotal,
+          discontinuedDate: discDate,
+          enrollmentStatus: 'Discontinued',
+          paymentStatus: status
+        });
+      } else if (status === 'Paid') {
         paidStudentsList.push(u);
-      } else if (effectivePaid > 0) {
-        status = 'Partially Paid';
-        pendingStudentsList.push(u);
       } else {
-        status = 'Pending';
         pendingStudentsList.push(u);
+      }
+
+      // Also include any additional discontinued courses from multi-course enrollments
+      if (Array.isArray(sp.enrolledCourses) && sp.enrolledCourses.length > 0) {
+        const primaryCid = course ? String(course._id) : '';
+        for (const ec of sp.enrolledCourses) {
+          const ecCid = ec.courseId ? String(ec.courseId) : '';
+          const ecIsDisc = ec.courseStatus === 'Discontinued' || ec.enrollmentStatus === 'Discontinued' || ec.enrollmentStatus === 'Course Discontinued';
+          if (ecIsDisc && ecCid && ecCid !== primaryCid) {
+            const ecPlan = (plansByStudent[String(u._id)] || []).find(p => p.courseId && String(p.courseId) === ecCid);
+            const ecExpected = Number(ecPlan?.totalAgreedFee || sp.totalCourseFee || 0);
+            const ecTxns = transactions.filter(t => String(t.studentId) === String(u._id) && t.status === 'Verified' && t.courseId && String(t.courseId) === ecCid);
+            const ecPaid = ecTxns.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            discontinuedStudentsDetails.push({
+              userId: u._id,
+              studentName: u.name,
+              studentId: u.studentId || sp.studentId || '—',
+              email: u.email,
+              courseId: ec.courseId,
+              courseName: ec.courseName || 'Course',
+              domain: ec.domain || 'Technical',
+              batchName: sp.batchId?.name || 'Individual Assignment',
+              totalCourseFee: ecExpected,
+              totalPaid: ecPaid,
+              remainingBalance: Math.max(0, ecExpected - ecPaid),
+              discontinuedDate: ec.discontinuedDate || ec.updatedAt || sp.updatedAt || null,
+              enrollmentStatus: 'Discontinued',
+              paymentStatus: ecPaid >= ecExpected && ecExpected > 0 ? 'Paid' : ecPaid > 0 ? 'Partially Paid' : 'Pending'
+            });
+          }
+        }
       }
 
       studentTable.push({
@@ -1313,6 +1440,7 @@ exports.getAdminFeeDashboard = async (req, res) => {
         email: u.email,
         username: u.username,
         phone: u.phone || '',
+        collegeName: sp.studentCollegeId?.name || sp.collegeName || '',
         courseTitle,
         courseId: course ? course._id : null,
         courseDuration: course ? (course.durationText || `${course.durationWeeks || 12} Weeks`) : (sp.courseDuration || '12 Weeks'),
@@ -1323,7 +1451,8 @@ exports.getAdminFeeDashboard = async (req, res) => {
         amountPaid: effectivePaid,
         pendingAmount: remainingTotal,
         paymentStatus: status,
-        courseStatus: plan?.courseStatus || sp.enrollmentStatus || 'Active',
+        courseStatus,
+        isDiscontinued,
         dueDate: latestInst ? latestInst.dueDate : new Date(),
         lastPaymentDate: studentTxns[0]?.paymentDate || sp.lastPaymentDate || null,
         installmentId: latestInst ? latestInst._id : null,
@@ -1351,6 +1480,10 @@ exports.getAdminFeeDashboard = async (req, res) => {
       };
     });
 
+    const partiallyPaidCount = studentTable.filter(s => s.paymentStatus === 'Partially Paid').length;
+    const unpaidCount = studentTable.filter(s => s.paymentStatus === 'Pending').length;
+    const paymentCollectionRate = totalExpectedFees > 0 ? Math.round((totalFeesCollected / totalExpectedFees) * 100) : 0;
+
     return res.json({
       success: true,
       data: {
@@ -1359,11 +1492,16 @@ exports.getAdminFeeDashboard = async (req, res) => {
           totalFeesCollected,
           totalPendingFees,
           paidStudentsCount: paidStudentsList.length,
+          partiallyPaidStudentsCount: partiallyPaidCount,
+          unpaidStudentsCount: unpaidCount,
           pendingStudentsCount: pendingStudentsList.length,
-          totalStudentsCount: eligibleProfiles.length
+          discontinuedStudentsCount: discontinuedStudentsDetails.length,
+          totalStudentsCount: eligibleProfiles.length,
+          paymentCollectionRate
         },
         monthlyCollectionReport: monthlyReport,
         students: studentTable,
+        discontinuedStudents: discontinuedStudentsDetails,
         recentTransactions: transactions.slice(0, 15)
       }
     });
@@ -1449,6 +1587,7 @@ exports.getCombinedOutstandingPayments = async (req, res) => {
     })
       .populate('userId', 'name email username studentId isActive studentType')
       .populate('enrolledCourseId', 'title domain category totalCourseFee')
+      .populate('studentCollegeId', 'name code city')
       .populate('batchId', 'name code')
       .lean();
 
@@ -1468,37 +1607,45 @@ exports.getCombinedOutstandingPayments = async (req, res) => {
       PaymentTransaction.find({ studentId: { $in: lmsUserIds }, category: 'Courses', status: 'Verified' }).lean()
     ]);
 
-    const planByStudent = new Map();
+    const plansByStudent = {};
     feePlans.forEach(p => {
-      if (p.studentId) planByStudent.set(String(p.studentId), p);
+      if (!p.studentId) return;
+      const uid = String(p.studentId);
+      if (!plansByStudent[uid]) plansByStudent[uid] = [];
+      plansByStudent[uid].push(p);
     });
 
-    const nextDueByStudent = new Map();
+    const instsByPlan = {};
     installments.forEach(inst => {
-      const sid = String(inst.studentId);
-      if (!nextDueByStudent.has(sid)) nextDueByStudent.set(sid, inst);
-    });
-
-    const paidByStudent = new Map();
-    transactions.forEach(t => {
-      const sid = String(t.studentId);
-      paidByStudent.set(sid, (paidByStudent.get(sid) || 0) + Number(t.amount || 0));
+      const pId = inst.feePlanId ? String(inst.feePlanId) : '';
+      if (!instsByPlan[pId]) instsByPlan[pId] = [];
+      instsByPlan[pId].push(inst);
     });
 
     const courseOutstanding = [];
     for (const sp of eligibleProfiles) {
-      const u = sp.userId;
+      const state = computeStudentCoursePaymentState({
+        sp,
+        plansByStudent,
+        instsByPlan,
+        transactions
+      });
+      const {
+        u,
+        courseTitle,
+        courseDomain,
+        studentInsts,
+        expectedTotal,
+        effectivePaid,
+        remainingTotal,
+        isDiscontinued
+      } = state;
+
+      // Show ONLY unpaid/pending course students (Total Paid === 0, Pending Amount > 0, not discontinued)
+      if (remainingTotal <= 0 || effectivePaid > 0 || isDiscontinued) continue;
+
       const uid = String(u._id);
-      const course = sp.enrolledCourseId;
-      const plan = planByStudent.get(uid);
-      const monthlyFee = sp.monthlyFee || 2000;
-      const totalFee = Number(plan?.totalAgreedFee || course?.totalCourseFee || monthlyFee * 12);
-      const totalPaid = Number(paidByStudent.get(uid) || 0);
-      const pendingAmount = Math.max(0, totalFee - totalPaid);
-
-      if (pendingAmount <= 0) continue;
-
-      const nextInst = nextDueByStudent.get(uid);
+      const nextInst = studentInsts.find(i => i.status === 'Pending' || i.status === 'Partially Paid' || i.status === 'Unpaid') || studentInsts[0];
       const dueDateObj = nextInst?.dueDate ? new Date(nextInst.dueDate) : (sp.createdAt ? new Date(sp.createdAt) : new Date(now));
       const daysPending = Math.max(0, Math.floor((now - dueDateObj.getTime()) / (1000 * 60 * 60 * 24)));
 
@@ -1507,15 +1654,16 @@ exports.getCombinedOutstandingPayments = async (req, res) => {
         studentName: u.name || 'Student',
         studentId: sp.studentId || u.studentId || u.username || uid.slice(-8).toUpperCase(),
         email: u.email || '',
-        courseName: course?.title || 'Course',
-        domain: course?.domain || course?.category || 'Technical',
+        courseName: courseTitle,
+        domain: courseDomain,
+        collegeName: sp.studentCollegeId?.name || sp.collegeName || '',
         batchName: sp.batchId?.name || 'Individual Assignment',
-        totalFee,
-        totalPaid,
-        pendingAmount,
+        totalFee: expectedTotal,
+        totalPaid: effectivePaid,
+        pendingAmount: remainingTotal,
         dueDate: dueDateObj.toISOString().slice(0, 10),
         daysPending,
-        paymentStatus: totalPaid > 0 ? 'Partially Paid' : 'Unpaid'
+        paymentStatus: 'Unpaid'
       });
     }
 

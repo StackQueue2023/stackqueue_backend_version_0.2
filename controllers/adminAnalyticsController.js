@@ -716,9 +716,11 @@ exports.getCourseAnalytics = async (req, res) => {
         }
         return true;
       });
-      const sCollected = studentTxns.reduce((sum, t) => sum + (t.amount || 0), 0);
-      const sPending = Math.max(0, sAgreed - sCollected);
-      const pStatus = sPending === 0 ? 'Paid' : sCollected > 0 ? 'Partial' : 'Pending';
+      const txnCollected = studentTxns.reduce((sum, t) => sum + (t.amount || 0), 0);
+      const isPlanMarkedPaid = matchingPlan?.paymentStatus === 'Paid';
+      const sCollected = isPlanMarkedPaid ? Math.max(txnCollected, sAgreed) : txnCollected;
+      const sPending = isPlanMarkedPaid ? 0 : Math.max(0, sAgreed - sCollected);
+      const pStatus = sPending === 0 && sAgreed > 0 ? 'Paid' : sCollected > 0 ? 'Partial' : 'Pending';
 
       const isBatch = Boolean(s.batch && s.batch.name);
       const batchName = isBatch ? s.batch.name : 'Individual Assignment';
@@ -738,8 +740,19 @@ exports.getCourseAnalytics = async (req, res) => {
         if (studentCompletedSet.has(mId)) completedModuleCount += 1;
       });
       const allCourseModulesCompleted = courseModuleSet.size > 0 && completedModuleCount >= courseModuleSet.size;
-      const isDiscontinued = s.isActive === false || s.enrollmentStatus === 'Discontinued';
-      const isStudentCompleted = !isDiscontinued && (allCourseModulesCompleted || isRowCompleted || s.enrollmentStatus === 'Completed');
+      const planCourseStatus = matchingPlan?.courseStatus || '';
+      const isDiscontinued = s.isActive === false ||
+        s.enrollmentStatus === 'Discontinued' ||
+        s.enrollmentStatus === 'Course Discontinued' ||
+        planCourseStatus === 'Course Discontinued' ||
+        matchingPlan?.status === 'Discontinued';
+      const isStudentCompleted = !isDiscontinued && (
+        allCourseModulesCompleted ||
+        isRowCompleted ||
+        s.enrollmentStatus === 'Completed' ||
+        s.enrollmentStatus === 'Course Completed' ||
+        planCourseStatus === 'Course Completed'
+      );
       const resolvedRowStatus = isDiscontinued ? 'Discontinued' : (isStudentCompleted ? 'Completed' : 'Active');
 
       const realProgressPercentage = courseModuleSet.size > 0
@@ -774,7 +787,11 @@ exports.getCourseAnalytics = async (req, res) => {
       rec.collected = 0;
       rec.active = 0;
       rec.completed = 0;
+      rec.discontinued = 0;
       rec.pending = 0;
+      rec.paidStudentsCount = 0;
+      rec.partiallyPaidStudentsCount = 0;
+      rec.pendingPaymentStudentsCount = 0;
     });
     studentRows.forEach(sr => {
       let matchedCId = sr.courseId && coursePerformanceMap.has(sr.courseId) ? sr.courseId : null;
@@ -787,7 +804,12 @@ exports.getCourseAnalytics = async (req, res) => {
         rec.totalFees += (sr.totalFee || 0);
         rec.collected += (sr.collectedFee || 0);
         if (sr.status === 'Completed') rec.completed += 1;
-        else if (sr.status === 'Active') rec.active += 1;
+        else if (sr.status === 'Discontinued') rec.discontinued += 1;
+        else rec.active += 1;
+
+        if (sr.paymentStatus === 'Paid') rec.paidStudentsCount += 1;
+        else if (sr.paymentStatus === 'Partial') rec.partiallyPaidStudentsCount += 1;
+        else rec.pendingPaymentStudentsCount += 1;
       }
     });
 
@@ -797,9 +819,10 @@ exports.getCourseAnalytics = async (req, res) => {
     grandActive = 0;
     grandCompleted = 0;
     coursePerformanceMap.forEach(rec => {
-      rec.pending = Math.max(0, rec.enrolled - rec.completed);
+      rec.pending = Math.max(0, rec.enrolled - rec.completed - rec.discontinued);
       rec.completionRate = rec.enrolled > 0 ? Math.round((rec.completed / rec.enrolled) * 100) : 0;
       rec.pendingReceivables = Math.max(0, rec.totalFees - rec.collected);
+      rec.paymentCollectionRate = rec.totalFees > 0 ? Math.round((rec.collected / rec.totalFees) * 100) : 0;
       grandTotalFees += rec.totalFees;
       grandCollected += rec.collected;
       grandPending += rec.pendingReceivables;
@@ -807,6 +830,10 @@ exports.getCourseAnalytics = async (req, res) => {
       grandCompleted += rec.completed;
     });
     const grandDiscontinued = studentRows.filter(s => s.status === 'Discontinued').length;
+    const paidStudentsCount = studentRows.filter(s => s.paymentStatus === 'Paid').length;
+    const partiallyPaidStudentsCount = studentRows.filter(s => s.paymentStatus === 'Partial').length;
+    const unpaidStudentsCount = studentRows.filter(s => s.paymentStatus === 'Pending').length;
+    const paymentCollectionRate = grandTotalFees > 0 ? Math.round((grandCollected / grandTotalFees) * 100) : 0;
 
     // 8. Financial Comparison Array for 3-Bar Chart
     const domainComparison = activeDomains.map(d => ({
@@ -819,11 +846,11 @@ exports.getCourseAnalytics = async (req, res) => {
       students: studentRows.filter(s => s.domain === d.domain || s.courseTitle === d.courseTitle)
     }));
 
-    // Status distributions
+    // Status distributions (Academic Completion independent of Payment Status)
     const statusDistribution = [
-      { name: 'Active Learning', count: grandActive, color: '#8B2BE2' },
-      { name: 'Curriculum Completed', count: grandCompleted, color: '#10B981' },
-      ...(grandDiscontinued > 0 ? [{ name: 'Discontinued', count: grandDiscontinued, color: '#F43F5E' }] : [])
+      { name: 'Active', count: grandActive, color: '#8B2BE2' },
+      { name: 'Completed', count: grandCompleted, color: '#10B981' },
+      { name: 'Discontinued', count: grandDiscontinued, color: '#F43F5E' }
     ];
 
     const paymentStatusDistribution = [
@@ -926,7 +953,25 @@ exports.getCourseAnalytics = async (req, res) => {
           collectedAmount: grandCollected,
           totalCollected: grandCollected,
           pendingAmount: grandPending,
-          totalPending: grandPending
+          totalPending: grandPending,
+          paymentCollectionRate
+        },
+        paymentAnalytics: {
+          totalStudents: grandEnrolled,
+          paidStudentsCount,
+          partiallyPaidStudentsCount,
+          pendingStudentsCount: unpaidStudentsCount,
+          totalExpectedFees: grandTotalFees,
+          totalFeesCollected: grandCollected,
+          totalPendingFees: grandPending,
+          paymentCollectionRate
+        },
+        academicAnalytics: {
+          enrolled: grandEnrolled,
+          active: grandActive,
+          completed: grandCompleted,
+          discontinued: grandDiscontinued,
+          completionRate: grandEnrolled > 0 ? Math.round((grandCompleted / grandEnrolled) * 100) : 0
         },
         students: filteredStudents,
         studentRows,

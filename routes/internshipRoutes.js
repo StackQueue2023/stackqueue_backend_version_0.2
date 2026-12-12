@@ -21,6 +21,7 @@ const studentOnly = [protect];
 // Sheet Preview & Import
 router.post('/preview-sheet', adminOnly, internshipController.previewSheet);
 router.post('/import-batch', adminOnly, internshipController.confirmAndImportBatch);
+router.get('/sheet-imports', adminOnly, internshipController.getSheetImports);
 
 // Batch Management
 router.get('/batches', adminOnly, internshipController.getAllBatches);

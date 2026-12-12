@@ -4,6 +4,7 @@ const StudentProfile = require('../models/StudentProfile');
 const StudentModuleStatus = require('../models/StudentModuleStatus');
 const Module = require('../models/Module');
 const Batch = require('../models/Batch');
+const { syncStudentCourseProgress } = require('../services/courseProgressSyncService');
 
 // ─────────────────────────────────────────────
 // GET /api/tutor/domain/students
@@ -11,9 +12,15 @@ const Batch = require('../models/Batch');
 // ─────────────────────────────────────────────
 exports.getTutorStudents = async (req, res) => {
   try {
-    const students = await StudentProfile.find({ assignedTutorId: req.user._id })
+    const students = await StudentProfile.find({
+      $or: [
+        { assignedTutorId: req.user._id },
+        { 'enrolledCourses.assignedTutorId': req.user._id }
+      ]
+    })
       .populate('userId', 'name email studentId')
-      .populate('enrolledCourseId', 'title slug');
+      .populate('enrolledCourseId', 'title slug')
+      .populate('enrolledCourses.courseId', 'title slug');
 
     return res.json({ success: true, data: students });
   } catch (err) {
@@ -167,16 +174,32 @@ exports.createDomainTask = async (req, res) => {
 exports.getStudentModules = async (req, res) => {
   try {
     const { studentUserId } = req.params;
+    const requestedCourseId = req.query.courseId;
     const profile = await StudentProfile.findOne({ userId: studentUserId })
       .populate('userId', 'name email studentId')
-      .populate('enrolledCourseId', 'title slug');
+      .populate('enrolledCourseId', 'title slug')
+      .populate('enrolledCourses.courseId', 'title slug');
 
     if (!profile) {
       return res.status(404).json({ success: false, message: 'Student profile not found.' });
     }
 
-    const targetCourseId = profile.enrolledCourseId?._id || profile.enrolledCourseId;
-    const targetDomain = profile.domain;
+    let targetCourseId = profile.enrolledCourseId?._id || profile.enrolledCourseId;
+    let targetCourseObj = profile.enrolledCourseId;
+    let targetDomain = profile.domain;
+
+    if (requestedCourseId) {
+      const matchedEc = (profile.enrolledCourses || []).find(
+        ec => String(ec.courseId?._id || ec.courseId) === String(requestedCourseId)
+      );
+      if (matchedEc) {
+        targetCourseId = matchedEc.courseId?._id || matchedEc.courseId;
+        targetCourseObj = matchedEc.courseId;
+        targetDomain = matchedEc.domain || matchedEc.courseId?.slug || targetDomain;
+      } else {
+        targetCourseId = requestedCourseId;
+      }
+    }
 
     let modules = [];
     if (targetCourseId) {
@@ -310,6 +333,10 @@ exports.updateStudentModuleStatus = async (req, res) => {
         { $set: { status: 'locked' } }
       );
     }
+
+    await syncStudentCourseProgress(studentUserId, mod.courseId).catch(syncErr => {
+      console.error('syncStudentCourseProgress error in updateStudentModuleStatus:', syncErr);
+    });
 
     return res.json({
       success: true,
@@ -502,6 +529,11 @@ exports.updateBatchModuleStatus = async (req, res) => {
         }
       }));
       await StudentModuleStatus.bulkWrite(bulkOps);
+
+      // Synchronize course-level completion status for each student in the batch
+      await Promise.all(
+        studentUserIds.map(sId => syncStudentCourseProgress(sId, mod.courseId).catch(() => null))
+      );
 
       // 2. If 'processing' (unlocked), unlock tasks for all students in batch
       if (status === 'processing') {

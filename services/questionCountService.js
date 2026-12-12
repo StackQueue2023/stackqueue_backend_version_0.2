@@ -20,13 +20,10 @@ function resolveAuthoritativeStatus(doc = {}) {
 
   if (vStatus === 'failed') return 'failed';
 
-  const hasVerifiedPass =
-    doc.isTested === true ||
-    doc.testingResult?.passed === true ||
-    doc.questionCategory === 'NON_CODING' ||
-    doc.evaluationMethod === 'conceptual';
+  // Count as 'tested' ONLY when an actual solution test execution passed (testingResult.passed === true)
+  const hasVerifiedPass = doc.testingResult?.passed === true;
 
-  if ((vStatus === 'tested' || vStatus === 'verified') && hasVerifiedPass) {
+  if (hasVerifiedPass && vStatus !== 'failed') {
     return 'tested';
   }
 
@@ -133,7 +130,7 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
       courseId: { $in: validCourseIds },
       isActive: true,
       isArchived: { $ne: true }
-    }).select('_id courseId moduleId targetFeature verificationStatus flagged isTested questionCategory evaluationMethod').lean(),
+    }).select('_id courseId moduleId targetFeature verificationStatus flagged isTested testingResult questionCategory evaluationMethod').lean(),
     isOverall
       ? InterviewQuestion.countDocuments({
           $or: [{ courseId: { $nin: validCourseIds } }, { courseId: null }, { courseId: { $exists: false } }]
@@ -156,10 +153,12 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
   const arenaIQs = activeIQs.filter(q => ['INTERVIEW_ARENA', 'interview'].includes(q.targetFeature));
   const mockIQs = activeIQs.filter(q => ['MOCK_INTERVIEW', 'mock'].includes(q.targetFeature));
   const dailyIQs = activeIQs.filter(q => q.targetFeature === 'DAILY_CHALLENGE');
+  const moduleIQs = activeIQs.filter(q => q.targetFeature === 'MODULE_QUESTIONS');
 
   const { bucket: arenaBucket } = tallyDocsByUniqueId(arenaIQs);
   const { bucket: mockBucket } = tallyDocsByUniqueId(mockIQs);
   const { bucket: dailyBucket } = tallyDocsByUniqueId(dailyIQs);
+  const { bucket: moduleIQBucket } = tallyDocsByUniqueId(moduleIQs);
 
   // Module-level breakdown computed from exact same uniqueTasks
   const moduleCounts = {};
@@ -175,12 +174,14 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
     }
   }
 
-  // Course catalog total = Interview Arena + Mock Interview + Testing & Practice
-  const total = arenaBucket.total + mockBucket.total + tpBucket.total;
-  const testedSolutions = arenaBucket.tested + mockBucket.tested + tpBucket.tested;
-  const flagged = arenaBucket.flagged + mockBucket.flagged + tpBucket.flagged;
-  const pending = arenaBucket.pending + mockBucket.pending + tpBucket.pending;
-  const failed = arenaBucket.failed + mockBucket.failed + tpBucket.failed;
+  // Question Bank Ledger (InterviewQuestion) = Interview Arena + Mock Interview + Daily Challenge + Module Questions
+  const questionBankLedgerTotal = arenaBucket.total + mockBucket.total + dailyBucket.total + moduleIQBucket.total;
+  // Course catalog overall = Question Bank Ledger + Testing & Practice (DomainTask)
+  const total = questionBankLedgerTotal + tpBucket.total;
+  const testedSolutions = arenaBucket.tested + mockBucket.tested + dailyBucket.tested + moduleIQBucket.tested + tpBucket.tested;
+  const flagged = arenaBucket.flagged + mockBucket.flagged + dailyBucket.flagged + moduleIQBucket.flagged + tpBucket.flagged;
+  const pending = arenaBucket.pending + mockBucket.pending + dailyBucket.pending + moduleIQBucket.pending + tpBucket.pending;
+  const failed = arenaBucket.failed + mockBucket.failed + dailyBucket.failed + moduleIQBucket.failed + tpBucket.failed;
 
   const uniqueFingerprints = new Set(
     uniqueTasks.map(t => t.semanticFingerprint).filter(Boolean)
@@ -210,6 +211,8 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
     mockInterview: mockBucket.total,
     testingPractice: tpBucket.total,
     dailyChallenge: dailyBucket.total,
+    moduleQuestions: moduleIQBucket.total,
+    questionBankLedgerTotal,
     total,
     testedSolutions,
     flagged,
@@ -231,7 +234,8 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
       testingPractice: tpBucket,
       interviewArena: arenaBucket,
       mockInterview: mockBucket,
-      dailyChallenge: dailyBucket
+      dailyChallenge: dailyBucket,
+      moduleQuestions: moduleIQBucket
     },
     moduleCounts
   };
