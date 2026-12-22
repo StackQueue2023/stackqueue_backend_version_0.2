@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const os = require('os');
+const { executePython } = require('./pythonRunnerService');
 
 // Temporary directory for sandboxed file runs
 const RUNNER_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'scratch_practical') : path.join(__dirname, '..', 'scratch', 'practical_runners');
@@ -93,22 +94,15 @@ async function runJS(code, inputStr, timeoutMs = 2000) {
 }
 
 /**
- * 2. Python Runner (Uses system Python 3.11)
+ * 2. Python Runner (Uses unified Python 3.11+ execution service)
  */
-function runPython(code, inputStr, timeoutMs = 3000) {
-  return new Promise((resolve) => {
-    const fileId = `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const scriptPath = path.join(RUNNER_DIR, `${fileId}.py`);
-
-    // If code uses input(), feed inputStr via stdin
-    // Also if code defines solution() function, call it
-    const harness = `
+async function runPython(code, inputStr, timeoutMs = 3000) {
+  const harness = `
 import sys
 import json
 
-raw_input_data = ${JSON.stringify(inputStr)}
+raw_input_data = ${JSON.stringify(inputStr || '')}
 
-# Redirect standard input simulation if needed
 ${code}
 
 if 'solution' in globals() and callable(globals()['solution']):
@@ -124,49 +118,10 @@ if 'solution' in globals() and callable(globals()['solution']):
         print(f"Error: {e}", file=sys.stderr)
 `;
 
-    fs.writeFileSync(scriptPath, harness, 'utf8');
-    const startTime = Date.now();
-
-    const child = spawn('python', [scriptPath], { timeout: timeoutMs });
-    let stdout = '';
-    let stderr = '';
-
-    if (inputStr) {
-      child.stdin.write(inputStr + '\n');
-    }
-    child.stdin.end();
-
-    child.stdout.on('data', d => stdout += d.toString());
-    child.stderr.on('data', d => stderr += d.toString());
-
-    child.on('close', (exitCode) => {
-      const executionTimeMs = Date.now() - startTime;
-      try { fs.unlinkSync(scriptPath); } catch (_) {}
-
-      if (exitCode !== 0) {
-        return resolve({
-          success: false,
-          error: (stderr || `Process exited with code ${exitCode}`).trim(),
-          output: stdout.trim(),
-          executionTimeMs
-        });
-      }
-      return resolve({
-        success: true,
-        output: stdout.trim(),
-        executionTimeMs
-      });
-    });
-
-    child.on('error', (err) => {
-      try { fs.unlinkSync(scriptPath); } catch (_) {}
-      resolve({
-        success: false,
-        error: `Python execution error: ${err.message}`,
-        output: '',
-        executionTimeMs: Date.now() - startTime
-      });
-    });
+  return executePython({
+    code: harness,
+    stdin: inputStr || '',
+    timeoutMs
   });
 }
 
@@ -364,7 +319,7 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
     totalTimeMs += (runResult.executionTimeMs || 0);
 
     if (!runResult.success) {
-      if (runResult.error && runResult.error.includes('Compilation Error')) {
+      if (runResult.isCompilationError || (runResult.error && runResult.error.includes('Compilation Error'))) {
         compilationError = runResult.error;
       }
       testResults.push({
@@ -375,6 +330,19 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
         passed: false,
         error: runResult.error || 'Execution failed',
         isHidden: false,
+        executionTimeMs: runResult.executionTimeMs || 0
+      });
+    } else if (tc.isCustom) {
+      passedCount++;
+      testResults.push({
+        caseNumber: i + 1,
+        input: tc.input || '',
+        expected: '',
+        actual: runResult.output || '',
+        passed: true,
+        error: null,
+        isHidden: false,
+        isCustom: true,
         executionTimeMs: runResult.executionTimeMs || 0
       });
     } else {

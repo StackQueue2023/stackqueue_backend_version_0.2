@@ -3,6 +3,7 @@ const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { runSql } = require('./sqlExecutionService');
+const { executePython } = require('./pythonRunnerService');
 const { runC, runCpp } = require('./cCppRunner');
 
 const os = require('os');
@@ -217,12 +218,8 @@ try {
 /**
  * 2. Python Runner (Python 3.11 with stdin simulation and LeetCode function support)
  */
-function runPython(code, inputStr, timeoutMs = 5000) {
-  return new Promise((resolve) => {
-    const fileId = `py_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const scriptPath = path.join(RUNNER_DIR, `${fileId}.py`);
-
-    const harness = `
+async function runPython(code, inputStr, timeoutMs = 5000) {
+  const harness = `
 import json
 import sys
 import io
@@ -298,41 +295,10 @@ else:
             sys.exit(1)
 `;
 
-    fs.writeFileSync(scriptPath, harness, 'utf8');
-    const startTime = Date.now();
-
-    execFile('python', [scriptPath], { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      const executionTimeMs = Date.now() - startTime;
-      try { fs.unlinkSync(scriptPath); } catch (_) {}
-
-      if (err) {
-        if (err.killed) {
-          return resolve({
-            success: false,
-            isTimeout: true,
-            error: `Time Limit Exceeded (${timeoutMs}ms)`,
-            output: '',
-            executionTimeMs
-          });
-        }
-
-        const isSyntax = (stderr || '').includes('SyntaxError');
-        return resolve({
-          success: false,
-          isCompilationError: isSyntax,
-          isRuntimeError: !isSyntax,
-          error: (stderr || err.message).trim(),
-          output: stdout ? stdout.trim() : '',
-          executionTimeMs
-        });
-      }
-
-      return resolve({
-        success: true,
-        output: (stdout || '').trim(),
-        executionTimeMs
-      });
-    });
+  return executePython({
+    code: harness,
+    stdin: inputStr || '',
+    timeoutMs
   });
 }
 

@@ -20,6 +20,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/py-exec",
+      "destination": "/api/py-exec.py"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index.js"
     }

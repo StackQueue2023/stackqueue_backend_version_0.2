@@ -728,7 +728,7 @@ exports.startTask = async (req, res) => {
 exports.runTaskCode = async (req, res) => {
   try {
     const { taskId } = req.params;
-    const { code, language } = req.body;
+    const { code, language, customInput } = req.body;
 
     const task = await DomainTask.findById(taskId);
     if (!task) return res.status(404).json({ success: false, message: 'Task not found.' });
@@ -800,16 +800,28 @@ exports.runTaskCode = async (req, res) => {
       return res.status(403).json({ success: false, message: 'This module is locked by your tutor. Wait for your tutor to start this module.' });
     }
 
-    let testCasesToRun = (task.testCases && task.testCases.length > 0)
-      ? task.testCases
-      : [];
+    const isCustomInputRun = customInput !== undefined && customInput !== null && String(customInput).trim() !== '';
 
-    if (testCasesToRun.length === 0) {
+    let testCasesToRun = [];
+    if (isCustomInputRun) {
       testCasesToRun = [{
-        input: task.sampleInput || '',
-        expectedOutput: task.sampleOutput || task.expectedOutput || '',
-        isHidden: false
+        input: String(customInput),
+        expectedOutput: '',
+        isHidden: false,
+        isCustom: true
       }];
+    } else {
+      testCasesToRun = (task.testCases && task.testCases.length > 0)
+        ? task.testCases
+        : [];
+
+      if (testCasesToRun.length === 0) {
+        testCasesToRun = [{
+          input: task.sampleInput || '',
+          expectedOutput: task.sampleOutput || task.expectedOutput || '',
+          isHidden: false
+        }];
+      }
     }
 
     let result;
@@ -830,15 +842,19 @@ exports.runTaskCode = async (req, res) => {
       });
     }
 
-    // Save student's active code and test results in progress
+    // Save student's active code and test results in progress (skip overwriting lastRunResults on custom input runs)
+    const updateSet = {
+      submittedCode: code,
+      language: language || task.domain
+    };
+    if (!isCustomInputRun) {
+      updateSet.lastRunResults = result.testResults || [];
+    }
+
     await StudentDomainProgress.findOneAndUpdate(
       { studentId: req.user._id, domainTaskId: taskId },
       {
-        $set: {
-          submittedCode: code,
-          language: language || task.domain,
-          lastRunResults: result.testResults || []
-        },
+        $set: updateSet,
         $setOnInsert: {
           studentId: req.user._id,
           domainTaskId: taskId,
