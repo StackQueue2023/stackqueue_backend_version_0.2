@@ -145,7 +145,7 @@ exports.getAssignedStudents = async (req, res) => {
 
     const [allModules, allModuleStatuses, allSessions, allDailyAttendances] = await Promise.all([
       allCourseIds.length > 0
-        ? Module.find({ courseId: { $in: allCourseIds }, isArchived: { $ne: true } }).sort({ order: 1 }).lean()
+        ? Module.find({ courseId: { $in: allCourseIds }, isArchived: { $ne: true }, isPublished: { $ne: false } }).sort({ order: 1 }).lean()
         : [],
       studentUserIds.length > 0
         ? StudentModuleStatus.find({ studentId: { $in: studentUserIds } }).lean()

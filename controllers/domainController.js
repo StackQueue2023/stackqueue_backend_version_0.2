@@ -346,10 +346,7 @@ exports.getDomainAnalytics = async (req, res) => {
     ]);
     totalPoints = pointsAgg[0]?.total || 0;
 
-    let syllabusProgress = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-
     if (isCompleted) {
-      syllabusProgress = 100;
       completedTasks = totalTasks;
       totalPoints = Math.max(totalPoints, completedItem?.finalPoints || 0, totalTasks * 10);
       inProgressTasks = 0;
@@ -384,6 +381,16 @@ exports.getDomainAnalytics = async (req, res) => {
       };
     }));
 
+    const totalModulesCount = moduleStats.length;
+    const completedModulesCount = isCompleted
+      ? totalModulesCount
+      : moduleStats.filter((m) => m.status === 'completed').length;
+    const syllabusProgress = isCompleted
+      ? 100
+      : (totalModulesCount > 0
+          ? Number(((completedModulesCount / totalModulesCount) * 100).toFixed(2))
+          : 0);
+
     return res.json({
       success: true,
       data: {
@@ -395,8 +402,10 @@ exports.getDomainAnalytics = async (req, res) => {
         inProgressTasks: isCompleted ? 0 : inProgressTasks,
         lockedTasks: isCompleted ? 0 : Math.max(0, totalTasks - completedTasks - inProgressTasks),
         totalPoints,
-        syllabusProgress: isCompleted ? 100 : syllabusProgress,
-        overallProgress: isCompleted ? 100 : syllabusProgress,
+        totalModules: totalModulesCount,
+        completedModules: completedModulesCount,
+        syllabusProgress,
+        overallProgress: syllabusProgress,
         isCompletedCourse: isCompleted,
         completedInfo: completedItem ? {
           completedAt: completedItem.completedAt,
