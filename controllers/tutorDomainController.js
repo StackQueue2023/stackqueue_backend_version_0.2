@@ -593,4 +593,106 @@ exports.updateBatchModuleStatus = async (req, res) => {
   }
 };
 
+/**
+ * POST /api/tutor/domain/confirm-course-completion
+ * Explicit manual confirmation by the assigned tutor after all modules are completed.
+ * Only updates the specified student + courseId enrollment; never affects other courses.
+ */
+exports.confirmCourseCompletion = async (req, res) => {
+  try {
+    const { studentUserId, courseId } = req.body;
+    if (!studentUserId || !courseId) {
+      return res.status(400).json({ success: false, message: 'studentUserId and courseId are required.' });
+    }
+
+    const profile = await StudentProfile.findOne({ userId: studentUserId });
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Student profile not found.' });
+    }
+
+    const cIdStr = String(courseId);
+    if (!Array.isArray(profile.enrolledCourses)) {
+      profile.enrolledCourses = [];
+    }
+
+    let entry = profile.enrolledCourses.find((e) => e.courseId && String(e.courseId) === cIdStr);
+    if (!entry && profile.enrolledCourseId && String(profile.enrolledCourseId) === cIdStr) {
+      const cDoc = await Course.findById(courseId).select('title slug domain').lean();
+      profile.enrolledCourses.push({
+        studentId: profile.studentId || '',
+        courseId,
+        courseName: cDoc?.title || '',
+        domain: (cDoc?.slug || cDoc?.domain || '').toLowerCase().trim(),
+        assignedTutorId: profile.assignedTutorId || null,
+        batchId: profile.batchId || null,
+        enrolledAt: profile.createdAt || new Date(),
+        enrollmentStatus: profile.enrollmentStatus || 'Active',
+        courseStatus: 'In Progress'
+      });
+      entry = profile.enrolledCourses[profile.enrolledCourses.length - 1];
+    }
+
+    if (!entry) {
+      return res.status(404).json({ success: false, message: 'Student is not enrolled in this course.' });
+    }
+
+    if (req.user.role !== 'admin') {
+      const assignedTutorId = entry.assignedTutorId
+        ? String(entry.assignedTutorId)
+        : (profile.assignedTutorId ? String(profile.assignedTutorId) : null);
+      if (assignedTutorId && assignedTutorId !== String(req.user._id)) {
+        return res.status(403).json({ success: false, message: 'Only the assigned tutor for this course can confirm completion.' });
+      }
+    }
+
+    if (entry.courseStatus === 'Discontinued' || entry.enrollmentStatus === 'Course Discontinued' || entry.enrollmentStatus === 'Discontinued') {
+      return res.status(400).json({ success: false, message: 'Cannot complete a discontinued course enrollment.' });
+    }
+
+    const { computeCourseModuleProgress } = require('../services/courseProgressSyncService');
+    const stats = await computeCourseModuleProgress(studentUserId, courseId, entry.completionDate, entry.courseStatus, true);
+    if (!stats.allModulesCompleted) {
+      return res.status(400).json({
+        success: false,
+        message: `All ${stats.totalModulesCount} course modules must be marked completed before confirming completion (${stats.completedModulesCount}/${stats.totalModulesCount} completed).`
+      });
+    }
+
+    const now = new Date();
+    entry.tutorConfirmedCompleted = true;
+    entry.courseStatus = 'Completed';
+    entry.enrollmentStatus = 'Completed';
+    entry.completionDate = now;
+    entry.completedAt = now;
+    entry.completedByTutorId = req.user._id;
+    entry.completedByTutorName = req.user.name || 'Tutor';
+    entry.totalModulesCount = stats.totalModulesCount;
+    entry.completedModulesCount = stats.completedModulesCount;
+    entry.progressPercentage = 100;
+
+    if (profile.enrolledCourseId && String(profile.enrolledCourseId) === cIdStr) {
+      profile.enrollmentStatus = 'Completed';
+    }
+
+    await profile.save();
+    await syncStudentCourseProgress(studentUserId, courseId);
+
+    return res.json({
+      success: true,
+      message: `Course "${entry.courseName || 'Course'}" confirmed as Completed by ${entry.completedByTutorName}.`,
+      data: {
+        studentUserId,
+        courseId,
+        studentId: entry.studentId || profile.studentId || '',
+        courseStatus: 'Completed',
+        completionDate: now,
+        completedByTutorName: entry.completedByTutorName
+      }
+    });
+  } catch (err) {
+    console.error('confirmCourseCompletion error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 

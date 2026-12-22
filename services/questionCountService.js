@@ -13,6 +13,17 @@ const StudentDomainProgress = require('../models/StudentDomainProgress');
  *   3. 'tested'  -> successfully validated & passed ((verificationStatus in ['tested', 'verified']) AND verified pass)
  *   4. 'pending' -> awaiting validation
  */
+function isNonCodingDoc(doc = {}) {
+  const tType = String(doc.taskType || doc.questionType || '').toLowerCase().trim();
+  const qCat = String(doc.questionCategory || '').toUpperCase().trim();
+  const eMethod = String(doc.evaluationMethod || '').toLowerCase().trim();
+  return (
+    ['reading', 'mcq', 'conceptual', 'non_coding', 'theory', 'descriptive'].includes(tType) ||
+    qCat === 'NON_CODING' ||
+    ['conceptual', 'mcq', 'reading', 'non_coding'].includes(eMethod)
+  );
+}
+
 function resolveAuthoritativeStatus(doc = {}) {
   const vStatus = String(doc.verificationStatus || '').toLowerCase().trim();
   const isFlagged = vStatus === 'flagged' || doc.flagged === true;
@@ -20,7 +31,12 @@ function resolveAuthoritativeStatus(doc = {}) {
 
   if (vStatus === 'failed') return 'failed';
 
-  // Count as 'tested' ONLY when an actual solution test execution passed (testingResult.passed === true)
+  // Reading tasks and MCQs must NEVER increment the Tested Solutions counter
+  if (isNonCodingDoc(doc)) {
+    return 'pending';
+  }
+
+  // Count as 'tested' ONLY when an actual coding solution test execution passed (testingResult.passed === true)
   const hasVerifiedPass = doc.testingResult?.passed === true;
 
   if (hasVerifiedPass && vStatus !== 'failed') {
@@ -125,12 +141,12 @@ async function getAggregatedQuestionCounts(courseId = 'overall') {
       courseId: { $in: validCourseIds },
       isActive: true,
       isArchived: { $ne: true }
-    }).select('_id courseId moduleId verificationStatus flagged isTested testingResult questionCategory evaluationMethod').lean(),
+    }).select('_id courseId moduleId taskType verificationStatus flagged isTested testingResult questionCategory evaluationMethod').lean(),
     InterviewQuestion.find({
       courseId: { $in: validCourseIds },
       isActive: true,
       isArchived: { $ne: true }
-    }).select('_id courseId moduleId targetFeature verificationStatus flagged isTested testingResult questionCategory evaluationMethod').lean(),
+    }).select('_id courseId moduleId targetFeature questionType verificationStatus flagged isTested testingResult questionCategory evaluationMethod').lean(),
     isOverall
       ? InterviewQuestion.countDocuments({
           $or: [{ courseId: { $nin: validCourseIds } }, { courseId: null }, { courseId: { $exists: false } }]

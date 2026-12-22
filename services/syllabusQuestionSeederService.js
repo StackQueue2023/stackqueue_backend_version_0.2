@@ -18,6 +18,26 @@ const {
 const { generateQuestionSpec } = require('./questionSpecificationEngine');
 
 /**
+ * Controlled exponential backoff retry helper for transient generation/DB/API errors
+ */
+async function withRetry(fn, { maxRetries = 3, baseDelayMs = 500, onRetry = null } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const delay = baseDelayMs * Math.pow(2, attempt);
+        if (onRetry) onRetry(attempt + 1, err);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+/**
  * Global synchronized counter for question numbers to guarantee uniqueness
  */
 async function getNextQuestionNumber() {
@@ -238,14 +258,18 @@ async function createValidatedBankQuestion({
     constraints: code.constraints,
     examples: [
       {
-        input: (code.sampleInput && code.sampleInput.trim()) ? code.sampleInput : `Topic Prompt: ${topic} (${moduleTitle})`,
-        output: (code.sampleOutput && code.sampleOutput.trim()) ? code.sampleOutput : (code.referenceSolution ? code.referenceSolution.slice(0, 180) : `Evaluated against ${topic} rubric`),
-        explanation: code.explanation || `Key concepts and expected approach for ${topic}.`
+        input: code.sampleInput !== undefined && code.sampleInput !== null ? String(code.sampleInput) : '',
+        output: code.sampleOutput !== undefined && code.sampleOutput !== null ? String(code.sampleOutput) : '',
+        explanation: code.explanation || 'Sample test case 1.'
       },
       {
-        input: (code.sampleInput2 && code.sampleInput2.trim()) ? code.sampleInput2 : (code.sampleInput && code.sampleInput.trim() ? code.sampleInput : `Applied Scenario: ${topic}`),
-        output: (code.sampleOutput2 && code.sampleOutput2.trim()) ? code.sampleOutput2 : (code.sampleOutput && code.sampleOutput.trim() ? code.sampleOutput : `Complete ${topic} deliverable & explanation`),
-        explanation: 'Secondary verification case'
+        input: code.sampleInput2 !== undefined && code.sampleInput2 !== null
+          ? String(code.sampleInput2)
+          : (code.sampleInput !== undefined && code.sampleInput !== null ? String(code.sampleInput) : ''),
+        output: code.sampleOutput2 !== undefined && code.sampleOutput2 !== null
+          ? String(code.sampleOutput2)
+          : (code.sampleOutput !== undefined && code.sampleOutput !== null ? String(code.sampleOutput) : ''),
+        explanation: 'Sample test case 2.'
       }
     ],
     starterCode: code.starterCode,
@@ -262,11 +286,27 @@ async function createValidatedBankQuestion({
     questionBankType: isModule ? 'MODULE' : bankType,
     questionType: isMock ? 'scenario' : (code.evaluationMethod || 'coding'),
     status: validation.valid ? 'Ready' : (validation.isSecurityViolation ? 'Failed' : 'Needs Review'),
-    verificationStatus: validation.valid ? (isMock ? 'verified' : 'tested') : 'pending',
+    verificationStatus: (validation.valid && (validation.evalRes?.allPassed === true || validation.evalRes?.success === true) && !isMock)
+      ? 'tested'
+      : (validation.valid ? 'verified' : 'pending'),
     generationStatus: 'approved',
     flagged: false,
     flagReason: '',
-    isTested: Boolean(validation.isTested || validation.valid),
+    isTested: Boolean(validation.valid && (validation.evalRes?.allPassed === true || validation.evalRes?.success === true) && !isMock),
+    testingResult: (validation.valid && (validation.evalRes?.allPassed === true || validation.evalRes?.success === true) && !isMock)
+      ? {
+          passed: true,
+          passedTests: validation.evalRes?.passedTests ?? (code.testCases?.length || 2),
+          totalTests: validation.evalRes?.totalTests ?? (code.testCases?.length || 2),
+          testedAt: new Date()
+        }
+      : {
+          passed: false,
+          passedTests: 0,
+          totalTests: code.testCases?.length || 2,
+          testedAt: null,
+          error: validation.valid ? '' : (validation.reason || 'Validation failed')
+        },
     referenceSolution: code.referenceSolution,
     testingSolution: code.testingSolution,
     explanation: code.explanation || `Optimal solution for ${topic} within ${moduleTitle}.`,
@@ -316,7 +356,12 @@ async function createValidatedBankQuestion({
  * 4. DAILY_CHALLENGE
  */
 async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
-  const { onProgress, forceRegenerate = false } = options;
+  const {
+    onProgress,
+    forceRegenerate = false,
+    resumeOnlyIncomplete = false,
+    completedModuleIds = new Set()
+  } = options;
   const course = await Course.findById(courseId);
   if (!course) throw new Error('Course not found');
 
@@ -335,6 +380,7 @@ async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
     mock: 0,
     daily: 0
   };
+  const moduleCheckpoints = [];
 
   const difficulties = ['Easy', 'Medium', 'Hard'];
   const existingFingerprints = new Set();
@@ -349,14 +395,43 @@ async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
       course
     );
 
+    const questionsRequired = (topics.length * 3) + (topics.length > 0 ? 1 : 0);
+
+    // Resume checkpoint optimization: skip modules already marked completed with full bank coverage
+    if (resumeOnlyIncomplete && !forceRegenerate && completedModuleIds.has(String(moduleId))) {
+      const existingModCount = await InterviewQuestion.countDocuments({ moduleId });
+      if (existingModCount >= questionsRequired && questionsRequired > 0) {
+        const testedModCount = await InterviewQuestion.countDocuments({ moduleId, isTested: true });
+        const cp = {
+          moduleId,
+          moduleOrder,
+          moduleTitle,
+          status: 'completed',
+          questionsRequired,
+          questionsGenerated: existingModCount,
+          questionsValidated: testedModCount,
+          questionsSaved: existingModCount,
+          failedQuestionCount: 0,
+          retryCount: 0,
+          lastSuccessAt: new Date(),
+          error: null,
+          percent: Math.round(((mIdx + 1) / modules.length) * 100)
+        };
+        moduleCheckpoints.push(cp);
+        if (onProgress) await onProgress(cp);
+        continue;
+      }
+    }
+
     const signatureUnchanged = Boolean(
       !forceRegenerate &&
+      !resumeOnlyIncomplete &&
       modDoc &&
       modDoc.topicsSignature &&
       modDoc.topicsSignature === scope.topicsSignature
     );
 
-    if (modDoc && !signatureUnchanged) {
+    if (modDoc && !signatureUnchanged && !resumeOnlyIncomplete) {
       // Topics changed or first strict pass: prune stale unsubmitted bank questions for this module
       const staleIds = await InterviewQuestion.find({ moduleId }).distinct('_id');
       const deletableIds = staleIds.filter(id => !protectedQIdSet.has(String(id)));
@@ -365,6 +440,14 @@ async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
         await InterviewQuestion.deleteMany({ _id: { $in: deletableIds } });
       }
     }
+
+    let modGenerated = 0;
+    let modValidated = 0;
+    let modSaved = 0;
+    let modFailed = 0;
+    let modRetries = 0;
+    let modLastError = null;
+    let modLastSuccessAt = null;
 
     for (let tIdx = 0; tIdx < topics.length; tIdx++) {
       const topic = topics[tIdx];
@@ -378,69 +461,109 @@ async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
       ];
 
       for (const b of banksForTopic) {
-        const existing = await InterviewQuestion.findOne({
-          moduleId,
-          topic,
-          targetFeature: b.bankType
-        }).select('_id').lean();
-
-        if (!existing || (forceRegenerate && !protectedQIdSet.has(String(existing._id)))) {
-          if (existing) {
-            await InterviewTestCase.deleteMany({ questionId: existing._id });
-            await InterviewQuestion.deleteOne({ _id: existing._id });
-          }
-          await createValidatedBankQuestion({
-            bankType: b.bankType,
-            courseId,
-            courseTitle,
-            domain,
+        try {
+          const existing = await InterviewQuestion.findOne({
             moduleId,
-            moduleOrder,
-            moduleTitle,
-            moduleDescription: modDoc?.description || '',
             topic,
-            topicId,
-            difficulty: b.diff,
-            baseTaskIndex: (tIdx % 12) + b.indexOffset,
-            scope,
-            existingFingerprints
-          });
-          createdQuestions[b.key]++;
+            targetFeature: b.bankType
+          }).select('_id isTested').lean();
+
+          if (!existing || (forceRegenerate && !protectedQIdSet.has(String(existing._id)))) {
+            if (existing) {
+              await InterviewTestCase.deleteMany({ questionId: existing._id });
+              await InterviewQuestion.deleteOne({ _id: existing._id });
+            }
+            const createdDoc = await withRetry(
+              () => createValidatedBankQuestion({
+                bankType: b.bankType,
+                courseId,
+                courseTitle,
+                domain,
+                moduleId,
+                moduleOrder,
+                moduleTitle,
+                moduleDescription: modDoc?.description || '',
+                topic,
+                topicId,
+                difficulty: b.diff,
+                baseTaskIndex: (tIdx % 12) + b.indexOffset,
+                scope,
+                existingFingerprints
+              }),
+              {
+                maxRetries: 2,
+                baseDelayMs: 500,
+                onRetry: () => { modRetries++; }
+              }
+            );
+            createdQuestions[b.key]++;
+            modGenerated++;
+            if (createdDoc?.isTested) modValidated++;
+            modSaved++;
+            modLastSuccessAt = new Date();
+          } else {
+            modGenerated++;
+            if (existing.isTested) modValidated++;
+            modSaved++;
+          }
+        } catch (qErr) {
+          modFailed++;
+          modLastError = qErr.message;
         }
       }
     }
 
     // Ensure at least one DAILY_CHALLENGE question exists for this module
     if (topics.length > 0) {
-      const existingDaily = await InterviewQuestion.findOne({
-        moduleId,
-        targetFeature: 'DAILY_CHALLENGE'
-      }).select('_id').lean();
-
-      if (!existingDaily || (forceRegenerate && !protectedQIdSet.has(String(existingDaily._id)))) {
-        if (existingDaily) {
-          await InterviewTestCase.deleteMany({ questionId: existingDaily._id });
-          await InterviewQuestion.deleteOne({ _id: existingDaily._id });
-        }
-        const dailyTopic = topics[0];
-        const dailyDiff = moduleOrder <= 3 ? 'Easy' : moduleOrder <= 10 ? 'Medium' : 'Hard';
-        await createValidatedBankQuestion({
-          bankType: 'DAILY_CHALLENGE',
-          courseId,
-          courseTitle,
-          domain,
+      try {
+        const existingDaily = await InterviewQuestion.findOne({
           moduleId,
-          moduleOrder,
-          moduleTitle,
-          moduleDescription: modDoc?.description || '',
-          topic: dailyTopic,
-          topicId: buildTopicId(moduleId, dailyTopic, 0),
-          difficulty: dailyDiff,
-          baseTaskIndex: moduleOrder,
-          scope,
-          existingFingerprints
-        });
-        createdQuestions.daily++;
+          targetFeature: 'DAILY_CHALLENGE'
+        }).select('_id isTested').lean();
+
+        if (!existingDaily || (forceRegenerate && !protectedQIdSet.has(String(existingDaily._id)))) {
+          if (existingDaily) {
+            await InterviewTestCase.deleteMany({ questionId: existingDaily._id });
+            await InterviewQuestion.deleteOne({ _id: existingDaily._id });
+          }
+          const dailyTopic = topics[0];
+          const dailyDiff = moduleOrder <= 3 ? 'Easy' : moduleOrder <= 10 ? 'Medium' : 'Hard';
+          const createdDaily = await withRetry(
+            () => createValidatedBankQuestion({
+              bankType: 'DAILY_CHALLENGE',
+              courseId,
+              courseTitle,
+              domain,
+              moduleId,
+              moduleOrder,
+              moduleTitle,
+              moduleDescription: modDoc?.description || '',
+              topic: dailyTopic,
+              topicId: buildTopicId(moduleId, dailyTopic, 0),
+              difficulty: dailyDiff,
+              baseTaskIndex: moduleOrder,
+              scope,
+              existingFingerprints
+            }),
+            {
+              maxRetries: 2,
+              baseDelayMs: 500,
+              onRetry: () => { modRetries++; }
+            }
+          );
+          createdQuestions.daily++;
+          modGenerated++;
+          if (createdDaily?.isTested) modValidated++;
+          modSaved++;
+          modLastSuccessAt = new Date();
+        } else {
+          modGenerated++;
+          if (existingDaily.isTested) modValidated++;
+          modSaved++;
+        }
+      } catch (dErr) {
+        modFailed++;
+        modLastError = dErr.message;
       }
     }
 
@@ -450,21 +573,39 @@ async function generateAllSyllabusQuestionBanks(courseId, options = {}) {
       });
     }
 
+    const modStatus = modFailed === 0
+      ? 'completed'
+      : (modSaved > 0 ? 'partially_completed' : 'failed');
+
+    const cp = {
+      moduleId,
+      moduleOrder,
+      moduleTitle,
+      status: modStatus,
+      questionsRequired,
+      questionsGenerated: modGenerated,
+      questionsValidated: modValidated,
+      questionsSaved: modSaved,
+      failedQuestionCount: modFailed,
+      retryCount: modRetries,
+      lastSuccessAt: modLastSuccessAt,
+      error: modLastError,
+      percent: Math.round(((mIdx + 1) / modules.length) * 100)
+    };
+    moduleCheckpoints.push(cp);
+
     if (onProgress) {
-      onProgress({
-        moduleOrder,
-        moduleTitle,
-        percent: Math.round(((mIdx + 1) / modules.length) * 100)
-      });
+      await onProgress(cp);
     }
   }
 
   return {
-    success: true,
+    success: moduleCheckpoints.every(c => c.status === 'completed'),
     courseTitle,
     domain,
     modulesCount: modules.length,
-    createdQuestions
+    createdQuestions,
+    moduleCheckpoints
   };
 }
 

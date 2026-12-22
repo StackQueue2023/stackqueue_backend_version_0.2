@@ -78,10 +78,21 @@ const syllabusGenerationJobSchema = new mongoose.Schema({
     moduleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Module' },
     title: { type: String, default: '' },
     order: { type: Number, default: 1 },
-    status: { type: String, enum: ['pending', 'generating', 'completed', 'failed'], default: 'pending' },
+    status: {
+      type: String,
+      enum: ['pending', 'generating', 'partially_completed', 'completed', 'failed'],
+      default: 'pending'
+    },
     progress: { type: Number, default: 0 },
+    questionsRequired: { type: Number, default: 0 },
+    questionsGenerated: { type: Number, default: 0 },
+    questionsValidated: { type: Number, default: 0 },
+    questionsSaved: { type: Number, default: 0 },
     questionsCount: { type: Number, default: 0 },
     testedCount: { type: Number, default: 0 },
+    failedQuestionCount: { type: Number, default: 0 },
+    retryCount: { type: Number, default: 0 },
+    lastSuccessAt: { type: Date, default: null },
     error: { type: String, default: null },
     completedAt: { type: Date, default: null }
   }],

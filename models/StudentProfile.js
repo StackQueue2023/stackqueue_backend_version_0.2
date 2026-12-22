@@ -184,6 +184,8 @@ const studentProfileSchema = new mongoose.Schema({
     finalProgress: { type: Number, default: 0 }
   }],
   enrolledCourses: [{
+    studentId: { type: String, trim: true, uppercase: true, default: '' },
+    feePlanId: { type: mongoose.Schema.Types.ObjectId, ref: 'FeePlan', default: null },
     courseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', required: true },
     courseName: { type: String, default: '' },
     domain: { type: String, lowercase: true, trim: true, default: '' },
@@ -205,7 +207,10 @@ const studentProfileSchema = new mongoose.Schema({
     totalModulesCount: { type: Number, default: 0, min: 0 },
     completionDate: { type: Date, default: null },
     completedAt: { type: Date, default: null },
-    discontinuedDate: { type: Date, default: null }
+    discontinuedDate: { type: Date, default: null },
+    tutorConfirmedCompleted: { type: Boolean, default: false },
+    completedByTutorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    completedByTutorName: { type: String, default: '' }
   }]
 }, { timestamps: true });
 
@@ -214,5 +219,7 @@ studentProfileSchema.index({ collegeId: 1 });
 studentProfileSchema.index({ enrolledCourseId: 1 });
 studentProfileSchema.index({ assignedTutorId: 1 });
 studentProfileSchema.index({ studentType: 1, createdAt: -1 });
+studentProfileSchema.index({ 'enrolledCourses.studentId': 1 });
+studentProfileSchema.index({ 'enrolledCourses.courseId': 1 });
 
 module.exports = mongoose.model('StudentProfile', studentProfileSchema);

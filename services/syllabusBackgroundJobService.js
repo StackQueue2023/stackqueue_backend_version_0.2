@@ -477,24 +477,60 @@ async function runSyllabusJob(jobId) {
 
     // 3. Extract topics and seed question banks (Interview Arena, Mock Interview, Testing Practice)
     job.currentStep = 'Syncing curriculum topics and generating question banks...';
-    job.progress = 88;
+    job.progress = 50;
     await job.save().catch(() => {});
 
     await extractCourseSyllabusTopics(course._id).catch(e => {
       systemLogger.warn(`[SyllabusJob] extractCourseSyllabusTopics warning: ${e.message}`);
     });
 
+    const previouslyCompletedModIds = new Set(
+      (job.moduleProgress || [])
+        .filter((mp) => mp.status === 'completed' && (mp.questionsSaved > 0 || mp.questionsCount > 0) && !mp.failedQuestionCount)
+        .map((mp) => String(mp.moduleId))
+    );
+
+    let bankResult = null;
+    let bankSeedingFailed = false;
     try {
-      await generateAllSyllabusQuestionBanks(course._id, {
+      bankResult = await generateAllSyllabusQuestionBanks(course._id, {
+        resumeOnlyIncomplete: Boolean(job.retryCount > 0),
+        completedModuleIds: previouslyCompletedModIds,
         onProgress: async (p) => {
-          job.progress = Math.min(98, 88 + Math.round((p.percent || 0) * 0.10));
-          job.currentStep = `Seeding Question Banks: Module ${p.moduleOrder} (${p.percent || 0}%)`;
-          if (p.percent >= 100 || (p.moduleOrder && p.moduleOrder % 5 === 0)) {
-            await job.save().catch(() => {});
+          const mpItem = (job.moduleProgress || []).find(
+            (m) => String(m.moduleId) === String(p.moduleId) || m.order === p.moduleOrder
+          );
+          if (mpItem) {
+            mpItem.status = p.status || 'completed';
+            mpItem.progress = p.status === 'completed' ? 100 : (p.questionsRequired > 0 ? Math.round((p.questionsSaved / p.questionsRequired) * 100) : 50);
+            mpItem.questionsRequired = p.questionsRequired || 0;
+            mpItem.questionsGenerated = p.questionsGenerated || 0;
+            mpItem.questionsValidated = p.questionsValidated || 0;
+            mpItem.questionsSaved = p.questionsSaved || 0;
+            mpItem.questionsCount = (mpItem.questionsCount || 0) + (p.questionsSaved || 0);
+            mpItem.testedCount = p.questionsValidated || 0;
+            mpItem.failedQuestionCount = p.failedQuestionCount || 0;
+            mpItem.retryCount = p.retryCount || 0;
+            mpItem.lastSuccessAt = p.lastSuccessAt || mpItem.lastSuccessAt;
+            mpItem.error = p.error || null;
+            if (p.status === 'completed') mpItem.completedAt = new Date();
           }
+
+          const doneMods = (job.moduleProgress || []).filter((m) => m.status === 'completed').length;
+          const errMods = (job.moduleProgress || []).filter((m) => m.status === 'failed' || m.status === 'partially_completed').length;
+          job.stats.completedModules = doneMods;
+          job.stats.failedModules = errMods;
+          job.currentModule = p.moduleTitle || job.currentModule;
+          job.progress = Math.min(98, 50 + Math.round((p.percent || 0) * 0.48));
+          job.currentStep = `Seeding Question Banks: Module ${p.moduleOrder} (${p.percent || 0}%)`;
+          await job.save().catch(() => {});
         }
       });
+      if (bankResult && bankResult.success === false) {
+        bankSeedingFailed = true;
+      }
     } catch (bankErr) {
+      bankSeedingFailed = true;
       systemLogger.error(`[SyllabusJob] Question bank seeding failed for course ${course._id}: ${bankErr.message}`);
       job.error = `Question bank seeding error: ${bankErr.message}`;
     }
@@ -518,13 +554,20 @@ async function runSyllabusJob(jobId) {
     job.stats.testedCount = finalTested;
     job.stats.flaggedCount = flaggedQuestions + flaggedTask;
 
-    if (failedModules > 0 && completedModules > 0) {
+    const finalCompletedMods = (job.moduleProgress || []).filter((m) => m.status === 'completed').length;
+    const finalIncompleteMods = (job.moduleProgress || []).filter((m) => m.status !== 'completed').length;
+    job.stats.completedModules = finalCompletedMods;
+    job.stats.failedModules = finalIncompleteMods;
+
+    if ((failedModules > 0 || finalIncompleteMods > 0 || bankSeedingFailed) && finalCompletedMods > 0) {
       job.status = 'partial';
-      job.error = `Partial Completion: ${completedModules} of ${totalModules} module(s) completed successfully. ${failedModules} module(s) encountered issues. You can resume to retry incomplete modules.`;
+      job.progress = Math.min(99, Math.round((finalCompletedMods / Math.max(1, totalModules)) * 100));
+      job.error = job.error || `Partial Completion: ${finalCompletedMods} of ${totalModules} module(s) completed successfully. ${finalIncompleteMods} module(s) remain incomplete. Click Resume Incomplete Modules to continue.`;
       job.completedAt = new Date();
-    } else if (failedModules > 0 && completedModules === 0) {
+    } else if (failedModules > 0 || bankSeedingFailed || (totalModules > 0 && finalCompletedMods === 0)) {
       job.status = 'failed';
-      job.error = `Generation encountered issues across modules. Click Resume to retry.`;
+      job.progress = Math.min(95, job.progress || 0);
+      job.error = job.error || `Generation encountered issues across modules. Click Resume to retry.`;
       job.completedAt = new Date();
     } else {
       job.status = 'completed';
@@ -588,6 +631,20 @@ async function resumeSyllabusJob(jobId) {
   const job = await SyllabusGenerationJob.findById(jobId);
   if (!job) {
     throw new Error(`Generation job not found for ID: ${jobId}`);
+  }
+
+  // Prevent duplicate concurrent jobs for the same course
+  if (activeRunningJobIds.has(String(job._id))) {
+    return job;
+  }
+  const activeSibling = await SyllabusGenerationJob.findOne({
+    courseId: job.courseId,
+    status: 'generating',
+    updatedAt: { $gt: new Date(Date.now() - 90 * 1000) },
+    _id: { $ne: job._id }
+  }).lean();
+  if (activeSibling) {
+    return activeSibling;
   }
 
   job.status = 'generating';

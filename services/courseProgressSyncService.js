@@ -7,13 +7,20 @@ const Module = require('../models/Module');
  * Compute a student's verified module completion and course status
  * for a single course strictly from Module + StudentModuleStatus records.
  */
-async function computeCourseModuleProgress(studentUserId, courseId, existingCompletionDate = null, existingStatus = null) {
+async function computeCourseModuleProgress(
+  studentUserId,
+  courseId,
+  existingCompletionDate = null,
+  existingStatus = null,
+  tutorConfirmedCompleted = false
+) {
   if (!studentUserId || !courseId) {
     return {
       totalModulesCount: 0,
       completedModulesCount: 0,
       processingModulesCount: 0,
       progressPercentage: 0,
+      allModulesCompleted: false,
       courseStatus: 'Not Started',
       completionDate: null
     };
@@ -64,17 +71,25 @@ async function computeCourseModuleProgress(studentUserId, courseId, existingComp
     ? Math.round((completedModulesCount / totalModulesCount) * 100)
     : 0;
 
+  const allModulesCompleted = totalModulesCount > 0 && completedModulesCount >= totalModulesCount;
+  const isTutorConfirmed = Boolean(
+    tutorConfirmedCompleted ||
+    existingStatus === 'Completed' ||
+    existingStatus === 'Course Completed'
+  );
+
   let courseStatus = 'Not Started';
   if (existingStatus === 'Discontinued' || existingStatus === 'Course Discontinued') {
     courseStatus = 'Discontinued';
-  } else if (totalModulesCount > 0 && completedModulesCount >= totalModulesCount) {
+  } else if (isTutorConfirmed) {
     courseStatus = 'Completed';
   } else if (completedModulesCount > 0 || processingModulesCount > 0) {
+    // Even if all modules are completed, remain 'In Progress' until tutor explicitly confirms completion
     courseStatus = 'In Progress';
   }
 
   const completionDate = courseStatus === 'Completed'
-    ? (latestCompletedAt || existingCompletionDate || new Date())
+    ? (existingCompletionDate || latestCompletedAt || new Date())
     : null;
 
   return {
@@ -82,6 +97,7 @@ async function computeCourseModuleProgress(studentUserId, courseId, existingComp
     completedModulesCount,
     processingModulesCount,
     progressPercentage,
+    allModulesCompleted,
     courseStatus,
     completionDate
   };
@@ -187,7 +203,8 @@ async function syncStudentCourseProgress(studentUserId, targetCourseId = null) {
         entry.completionDate || entry.completedAt,
         entry.enrollmentStatus === 'Course Discontinued' || entry.enrollmentStatus === 'Discontinued'
           ? 'Discontinued'
-          : entry.courseStatus
+          : entry.courseStatus,
+        Boolean(entry.tutorConfirmedCompleted)
       );
       entry.totalModulesCount = stats.totalModulesCount;
       entry.completedModulesCount = stats.completedModulesCount;

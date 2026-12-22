@@ -11,7 +11,8 @@ const {
   getStudentModules,
   updateStudentModuleStatus,
   getBatchModules,
-  updateBatchModuleStatus
+  updateBatchModuleStatus,
+  confirmCourseCompletion
 } = require('../controllers/tutorDomainController');
 
 const isTutorOrAdmin = (req, res, next) => {
@@ -36,5 +37,6 @@ router.post('/tasks',                                                      creat
 router.post('/tasks/:taskId/enable',                                       enableTask);
 router.post('/tasks/:taskId/disable',                                      disableTask);
 router.post('/progress/:studentId/:taskId/complete',                       markStudentTaskComplete);
+router.post('/confirm-course-completion',                                    confirmCourseCompletion);
 
 module.exports = router;

@@ -129,6 +129,10 @@ const internshipBatchSchema = new mongoose.Schema({
     enum: ['active', 'completed', 'archived'],
     default: 'active'
   },
+  importedAt: {
+    type: Date,
+    default: Date.now
+  },
   importHistory: [{
     importedAt: {
       type: Date,

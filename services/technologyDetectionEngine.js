@@ -459,19 +459,23 @@ function getStarterCodeForTechnology(technology, language, topic = '') {
   }
 
   if (lang === 'python') {
-    return `# Solution for: ${cleanTopic} (${technology})\nimport sys\n\ndef solve():\n    raw_input = sys.stdin.read().strip()\n    # Implement ${technology} logic here\n    if raw_input:\n        print(f"Solved: {raw_input.upper()}")\n    else:\n        print("Solved: READY")\n\nif __name__ == '__main__':\n    solve()\n`;
+    return `# Write your Python solution here\nimport sys\n\ndef solve():\n    data = sys.stdin.read().strip()\n    # Read input according to the Input Format and print the exact Output Format\n\nif __name__ == '__main__':\n    solve()\n`;
   }
 
   if (lang === 'java') {
-    return `// Solution for: ${cleanTopic} (${technology})\nimport java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        if (sc.hasNextLine()) {\n            String input = sc.nextLine().trim();\n            // Implement ${technology} solution here\n            System.out.println("Solved: " + input.toUpperCase());\n        } else {\n            System.out.println("Solved: READY");\n        }\n    }\n}\n`;
+    return `import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Read input according to the Input Format and print the exact Output Format\n    }\n}\n`;
   }
 
   if (lang === 'cpp') {
-    return `// Solution for: ${cleanTopic} (${technology})\n#include <iostream>\n#include <string>\nusing namespace std;\n\nint main() {\n    string input;\n    if (getline(cin, input)) {\n        // Implement ${technology} solution here\n        cout << "Solved: " << input << endl;\n    } else {\n        cout << "Solved: READY" << endl;\n    }\n    return 0;\n}\n`;
+    return `#include <iostream>\n#include <string>\nusing namespace std;\n\nint main() {\n    // Read input according to the Input Format and print the exact Output Format\n    return 0;\n}\n`;
+  }
+
+  if (lang === 'c') {
+    return `#include <stdio.h>\n\nint main() {\n    // Read input according to the Input Format and print the exact Output Format\n    return 0;\n}\n`;
   }
 
   // Default JavaScript with prompt() support
-  return `// Solution for: ${cleanTopic} (${technology})\nfunction solution() {\n    const str = prompt("");\n    // Implement ${technology} solution here\n    return str;\n}\n\nconst res = solution();\nconsole.log(res);\n`;
+  return `// Read input using prompt() and print output using console.log()\nfunction solve() {\n    // Implement solution here\n}\n\nsolve();\n`;
 }
 
 /**
@@ -505,9 +509,15 @@ function classifyQuestionCategory({
   }
 
   const isExplicitProgrammingLang = ['java', 'python', 'cpp', 'c', 'javascript', 'typescript', 'react', 'angular'].some(l => techNorm.includes(l));
-  const isCodingTaskType = ['coding', 'practical', 'challenge'].includes(String(taskType).toLowerCase());
 
-  if (isConceptualTopic && !hasExplicitCodingAction && !(isExplicitProgrammingLang && isCodingTaskType)) {
+  // For explicit programming language courses/modules (Java, Python, C, C++, JS),
+  // never misclassify programming topics as NON_CODING just because the module title
+  // contains words like "Introduction to JAVA" or "Fundamentals".
+  if (isExplicitProgrammingLang && evalNorm !== 'conceptual' && String(taskType).toLowerCase() !== 'reading') {
+    return 'CODING';
+  }
+
+  if (isConceptualTopic && !hasExplicitCodingAction) {
     return 'NON_CODING';
   }
 

@@ -462,6 +462,9 @@ exports.confirmAndImportBatch = async (req, res) => {
           batch.fullyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Fully Paid').length;
           batch.partiallyPaidCount = batchStudents.filter(s => s.paymentStatus === 'Partially Paid').length;
           batch.unpaidCount = batchStudents.filter(s => s.paymentStatus === 'Unpaid').length;
+          if (!batch.importedAt) {
+            batch.importedAt = new Date();
+          }
           batch.importHistory.push({
             importedAt: new Date(),
             rowsCount: group.students.length,

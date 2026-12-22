@@ -231,6 +231,27 @@ async function validateGeneratedQuestion({
   if (!question.title || !question.problemStatement || !question.outputFormat) {
     return { valid: false, reason: 'Incomplete IPO fields (title/problemStatement/outputFormat)' };
   }
+  if (/###\s*Conceptual Question:|Conceptual Understanding & Architecture/i.test(`${question.title} ${question.problemStatement}`)) {
+    return { valid: false, reason: 'Conceptual prompt cannot be published as an executable coding problem.' };
+  }
+  const exText = JSON.stringify(question.examples || []) + ' ' + String(question.sampleInput || '') + ' ' + String(question.sampleOutput || '');
+  if (/Topic Prompt:|Applied Scenario:|deliverable & explanation/i.test(exText)) {
+    return { valid: false, reason: 'Fake descriptive placeholder examples are prohibited for coding questions.' };
+  }
+  const refStr = String(question.referenceSolution || '');
+  const starterStr = typeof question.starterCode === 'object'
+    ? Object.values(question.starterCode || {}).join('\n')
+    : String(question.starterCode || '');
+  if (/Solved:\s*READY|"Solved:\s*"\s*\+\s*input\.toUpperCase|f"Solved:\s*\{raw_input\.upper\(\)\}"/i.test(`${refStr}\n${starterStr}`)) {
+    return { valid: false, reason: 'Placeholder code ("Solved: READY" / uppercase echo) is prohibited.' };
+  }
+  const langCheck = checkLanguageMatch(scope.language, refStr);
+  if (!langCheck.valid) {
+    return { valid: false, reason: langCheck.reason };
+  }
+  if (question.sampleOutput === undefined || question.sampleOutput === null || String(question.sampleOutput).trim() === '') {
+    return { valid: false, reason: 'Coding question must have a valid non-empty sampleOutput.' };
+  }
   const testCases = Array.isArray(question.testCases) ? question.testCases : [];
   if (testCases.length < 2) {
     return { valid: false, reason: 'Insufficient test cases (need at least 2)' };

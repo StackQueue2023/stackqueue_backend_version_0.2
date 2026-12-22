@@ -213,13 +213,23 @@ exports.getAssignedStudents = async (req, res) => {
       });
       const attendancePercentage = marked > 0 ? Math.round((present / marked) * 100) : 0;
 
-      const rawStatus = enrollmentItem?.enrollmentStatus || enrollmentItem?.courseStatus || 'Active';
+      const rawEnrollStatus = enrollmentItem?.enrollmentStatus || 'Active';
+      const rawCourseStatus = enrollmentItem?.courseStatus || '';
+      const allModulesCompleted = totalModules > 0 && completedModules >= totalModules;
+      const tutorConfirmedCompleted = Boolean(
+        enrollmentItem?.tutorConfirmedCompleted ||
+        rawCourseStatus === 'Completed' ||
+        rawEnrollStatus === 'Completed' ||
+        rawEnrollStatus === 'Course Completed'
+      );
+
       let learningStatus = 'Not Started';
-      if (rawStatus === 'Discontinued' || rawStatus === 'Course Discontinued') {
+      if (rawCourseStatus === 'Discontinued' || rawEnrollStatus === 'Discontinued' || rawEnrollStatus === 'Course Discontinued') {
         learningStatus = 'Discontinued';
-      } else if (totalModules > 0 && completedModules >= totalModules) {
+      } else if (tutorConfirmedCompleted) {
         learningStatus = 'Completed';
       } else if (completedModules > 0 || processingModules > 0) {
+        // Remain 'In Progress' until tutor explicitly confirms course completion
         learningStatus = 'In Progress';
       }
 
@@ -231,6 +241,10 @@ exports.getAssignedStudents = async (req, res) => {
         progressPercent,
         currentModuleName,
         attendancePercentage,
+        allModulesCompleted,
+        tutorConfirmedCompleted,
+        completionDate: enrollmentItem?.completionDate || enrollmentItem?.completedAt || null,
+        completedByTutorName: enrollmentItem?.completedByTutorName || '',
         learningStatus
       };
     };
@@ -334,7 +348,7 @@ exports.getAssignedStudents = async (req, res) => {
             profileId: st._id,
             userId: u,
             studentName: u.name || 'Student',
-            studentId: st.studentId || u.studentId || '—',
+            studentId: ce.enrollmentItem?.studentId || st.studentId || u.studentId || '—',
             username: u.username || '—',
             email: u.email || '—',
             collegeName,
@@ -349,6 +363,10 @@ exports.getAssignedStudents = async (req, res) => {
             totalModules: metrics.totalModules,
             attendancePercentage: metrics.attendancePercentage,
             learningStatus: metrics.learningStatus,
+            allModulesCompleted: metrics.allModulesCompleted,
+            tutorConfirmedCompleted: metrics.tutorConfirmedCompleted,
+            completionDate: metrics.completionDate,
+            completedByTutorName: metrics.completedByTutorName,
             progress: metrics
           });
         }

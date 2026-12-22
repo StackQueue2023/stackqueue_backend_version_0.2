@@ -1,5 +1,9 @@
 const SheetTrackingSession = require('../models/SheetTrackingSession');
-const { computeSessionSnapshot, generateTrackingSessionPdfBuffer } = require('../services/sheetTrackingService');
+const {
+  computeSessionSnapshot,
+  ensureSnapshotChronologicalOrder,
+  generateTrackingSessionPdfBuffer
+} = require('../services/sheetTrackingService');
 
 async function generateNextSessionId() {
   const count = await SheetTrackingSession.countDocuments();
@@ -204,9 +208,13 @@ exports.getTrackingSessionDetails = async (req, res) => {
       .lean();
     if (!session) return res.status(404).json({ success: false, message: 'Session not found.' });
 
-    const data = session.status === 'Completed' && session.snapshot
-      ? session.snapshot
-      : await computeSessionSnapshot(session);
+    let data;
+    if (session.status === 'Completed' && session.snapshot) {
+      const { snapshot: ordered } = await ensureSnapshotChronologicalOrder(session, session.snapshot);
+      data = ordered;
+    } else {
+      data = await computeSessionSnapshot(session);
+    }
 
     return res.json({ success: true, session, ...data });
   } catch (err) {
@@ -224,10 +232,18 @@ exports.downloadSessionPdf = async (req, res) => {
 
     let pdfBuffer;
     if (session.pdfReport?.pdfBase64) {
-      pdfBuffer = Buffer.from(session.pdfReport.pdfBase64, 'base64');
+      if (session.snapshot) {
+        const { snapshot: ordered, reordered } = await ensureSnapshotChronologicalOrder(session, session.snapshot);
+        pdfBuffer = reordered
+          ? await generateTrackingSessionPdfBuffer(session, ordered)
+          : Buffer.from(session.pdfReport.pdfBase64, 'base64');
+      } else {
+        pdfBuffer = Buffer.from(session.pdfReport.pdfBase64, 'base64');
+      }
     } else {
-      const snapshot = session.snapshot || (await computeSessionSnapshot(session));
-      pdfBuffer = await generateTrackingSessionPdfBuffer(session, snapshot);
+      const rawSnapshot = session.snapshot || (await computeSessionSnapshot(session));
+      const { snapshot: ordered } = await ensureSnapshotChronologicalOrder(session, rawSnapshot);
+      pdfBuffer = await generateTrackingSessionPdfBuffer(session, ordered);
     }
 
     const filename = session.pdfReport?.filename || `STACK_QUEUE_Batch_Report_${session.sessionId}.pdf`;

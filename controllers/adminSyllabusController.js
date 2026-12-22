@@ -1214,6 +1214,14 @@ exports.getGenerationStatus = async (req, res) => {
 
     const isConnected = mongoose.connection.readyState === 1;
 
+    const mpList = Array.isArray(latestJob?.moduleProgress) ? latestJob.moduleProgress : [];
+    const accurateCompletedMods = mpList.length > 0
+      ? mpList.filter(m => m.status === 'completed').length
+      : (latestJob?.stats?.completedModules || (latestJob?.status === 'completed' ? (counts.totalModules || 4) : 0));
+    const accurateFailedMods = mpList.length > 0
+      ? mpList.filter(m => m.status === 'failed' || m.status === 'partially_completed').length
+      : (latestJob?.stats?.failedModules || 0);
+
     return res.json({
       success: true,
       data: {
@@ -1226,8 +1234,8 @@ exports.getGenerationStatus = async (req, res) => {
           aiServiceStatus: 'active',
           currentModule: latestJob?.currentModule || 'All modules ready',
           totalModules: latestJob?.stats?.totalModules || counts.totalModules || 4,
-          completedModules: latestJob?.stats?.completedModules || (latestJob?.status === 'completed' ? (counts.totalModules || 4) : 0),
-          failedModules: latestJob?.stats?.failedModules || 0,
+          completedModules: accurateCompletedMods,
+          failedModules: accurateFailedMods,
           generatedQuestionsCount: counts.total || 0,
           jobStatus: latestJob?.status || (counts.total > 0 ? 'completed' : 'pending')
         },
@@ -1459,6 +1467,14 @@ exports.retryGeneration = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Job not found.' });
     }
 
+    if (job.status === 'generating' && job.updatedAt && (Date.now() - new Date(job.updatedAt).getTime()) < 90 * 1000) {
+      return res.json({
+        success: true,
+        message: 'Generation job is already running in background.',
+        data: { jobId: job._id, status: 'generating' }
+      });
+    }
+
     if (job.parsedModules && job.parsedModules.length > 0) {
       await resumeSyllabusJob(job._id);
     } else {
@@ -1500,6 +1516,14 @@ exports.cancelJob = async (req, res) => {
     const job = await SyllabusGenerationJob.findById(jobId);
     if (!job) {
       return res.status(404).json({ success: false, message: 'Job not found.' });
+    }
+
+    if (job.status === 'generating' && job.updatedAt && (Date.now() - new Date(job.updatedAt).getTime()) < 90 * 1000) {
+      return res.json({
+        success: true,
+        message: 'Generation job is already running in background.',
+        data: { jobId: job._id, status: 'generating' }
+      });
     }
 
     job.status = 'cancelled';

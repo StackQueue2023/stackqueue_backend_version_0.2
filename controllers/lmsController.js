@@ -41,6 +41,51 @@ const { awardQuestionXpIdempotent } = require('../services/xpEngine');
 const { syncStudentCourseProgress } = require('../services/courseProgressSyncService');
 
 /**
+ * Generate a unique course-specific Student ID preserving SQ-<COURSE_PREFIX>-XXXX format
+ */
+async function generateCourseStudentId(courseTitle = '') {
+  const t = String(courseTitle || '').trim().toUpperCase();
+  let prefix = 'ST';
+  if (t.includes('FULL STACK') || t.includes('MERN') || t.includes('WEB DEV')) prefix = 'FS';
+  else if (t.includes('JAVA')) prefix = 'JA';
+  else if (t.includes('PYTHON')) prefix = 'PY';
+  else if (t.includes('DATA ANALYTICS')) prefix = 'DA';
+  else if (t.includes('DATA SCIENCE')) prefix = 'DS';
+  else if (t.includes('CYBER')) prefix = 'CS';
+  else if (t.includes('CLOUD') || t.includes('AWS')) prefix = 'CL';
+  else {
+    const letters = t.replace(/[^A-Z]/g, '');
+    if (letters.length >= 2) prefix = letters.slice(0, 2);
+  }
+
+  const re = new RegExp(`^SQ-${prefix}-(\\d+)$`, 'i');
+  const [users, profiles, plans] = await Promise.all([
+    User.find({ studentId: re }).select('studentId').lean(),
+    StudentProfile.find({
+      $or: [{ studentId: re }, { 'enrolledCourses.studentId': re }]
+    }).select('studentId enrolledCourses.studentId').lean(),
+    FeePlan.find({ studentCode: re }).select('studentCode').lean()
+  ]);
+
+  let maxNum = 0;
+  const checkCode = (code) => {
+    const m = String(code || '').match(re);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  };
+  users.forEach(u => checkCode(u.studentId));
+  profiles.forEach(p => {
+    checkCode(p.studentId);
+    (p.enrolledCourses || []).forEach(ec => checkCode(ec.studentId));
+  });
+  plans.forEach(fp => checkCode(fp.studentCode));
+
+  return `SQ-${prefix}-${String(maxNum + 1).padStart(4, '0')}`;
+}
+
+/**
  * Helper to ensure student has an active FeePlan and Month 1 installment
  */
 async function ensureStudentFeePlanAndInstallment({
@@ -53,7 +98,8 @@ async function ensureStudentFeePlanAndInstallment({
   paymentDate,
   transactionId,
   tutorId,
-  batchId
+  batchId,
+  studentCodeOverride
 }) {
   if (!courseId) return null;
   const course = await Course.findById(courseId);
@@ -110,7 +156,7 @@ async function ensureStudentFeePlanAndInstallment({
   // Do NOT assume course duration equals the number of monthly installments!
   const numInstallments = remainingPrincipal > 0 ? Math.ceil(remainingPrincipal / agreedMonthly) : 0;
 
-  const studentCode = user.studentId || 'STU1001';
+  const studentCode = (studentCodeOverride && String(studentCodeOverride).trim().toUpperCase()) || user.studentId || 'STU1001';
 
   let feePlan = await FeePlan.findOne({
     studentId: user._id,
@@ -494,6 +540,8 @@ exports.adminCreateStudent = async (req, res) => {
           // Preserve existing primary course in enrolledCourses (never mark it completed just because a new course is added)
           if (profile.enrolledCourseId && !profile.enrolledCourses.some(c => c.courseId?.toString() === profile.enrolledCourseId.toString())) {
             profile.enrolledCourses.push({
+              studentId: profile.studentId || targetUser.studentId || '',
+              feePlanId: profile.feePlanId || null,
               courseId: profile.enrolledCourseId,
               domain: profile.domain || '',
               assignedTutorId: profile.assignedTutorId || null,
@@ -510,8 +558,12 @@ exports.adminCreateStudent = async (req, res) => {
 
           const newCourseDoc = await Course.findById(courseId).select('title slug domain').lean();
           const newCourseDomain = (newCourseDoc?.slug || newCourseDoc?.domain || '').toLowerCase().trim();
+          const courseSpecificStudentId = (normStudentId && normStudentId !== targetUser.studentId && normStudentId !== profile.studentId)
+            ? normStudentId
+            : await generateCourseStudentId(newCourseDoc?.title || '');
 
           profile.enrolledCourses.push({
+            studentId: courseSpecificStudentId,
             courseId,
             courseName: newCourseDoc?.title || '',
             domain: newCourseDomain,
@@ -562,7 +614,10 @@ exports.adminCreateStudent = async (req, res) => {
       }
 
       if (courseId) {
-        await ensureStudentFeePlanAndInstallment({
+        const matchedCourseEntry = Array.isArray(profile.enrolledCourses)
+          ? profile.enrolledCourses.find(c => c.courseId && c.courseId.toString() === courseId.toString())
+          : null;
+        const createdPlan = await ensureStudentFeePlanAndInstallment({
           user: targetUser,
           courseId,
           totalCourseFee,
@@ -571,9 +626,14 @@ exports.adminCreateStudent = async (req, res) => {
           paymentMode,
           paymentDate,
           transactionId,
-          tutorId: profile.assignedTutorId,
-          batchId: profile.batchId
+          tutorId: matchedCourseEntry?.assignedTutorId || profile.assignedTutorId,
+          batchId: matchedCourseEntry?.batchId || profile.batchId,
+          studentCodeOverride: matchedCourseEntry?.studentId || targetUser.studentId
         });
+        if (createdPlan && matchedCourseEntry) {
+          matchedCourseEntry.feePlanId = createdPlan._id;
+          await profile.save();
+        }
       }
 
       // Notify student of extra course
@@ -1069,6 +1129,9 @@ exports.adminGetStudents = async (req, res) => {
       StudentProfile.find(filter)
         .populate('userId', 'name email username studentId phone avatar isActive role studentType')
         .populate('enrolledCourseId', 'title slug level durationWeeks')
+        .populate('enrolledCourses.courseId', 'title slug level durationWeeks')
+        .populate('enrolledCourses.assignedTutorId', 'name email')
+        .populate('enrolledCourses.batchId', 'name code mode startDate endDate startTime endTime')
         .populate('studentCollegeId', 'name code city')
         .populate('assignedTutorId', 'name email')
         .populate('batchId', 'name code mode startDate endDate startTime endTime')
@@ -1097,15 +1160,9 @@ exports.adminGetStudents = async (req, res) => {
       return sType === 'LMS' || sType === 'BOTH';
     });
 
-    const formattedStudents = profiles.map((p) => {
-      const studentObj = { ...p };
-      studentObj.collegeName = p.studentCollegeId?.name || p.collegeName || '';
-      studentObj.studentCollegeId = p.studentCollegeId?._id || p.studentCollegeId || null;
-      const uIdStr = p.userId?._id?.toString();
-      const cIdStr = p.enrolledCourseId?._id?.toString();
-      const cTitleLower = (p.enrolledCourseId?.title || '').trim().toLowerCase();
+    const formattedStudents = [];
 
-      // 1. Attendance scoped strictly to this student's current course enrollment (Session + StudentAttendance)
+    const buildCourseAttendance = (uIdStr, cIdStr, courseTitleLabel) => {
       const studentSessions = sessions.filter((s) => {
         if (cIdStr && s.courseId) {
           return s.courseId.toString() === cIdStr && (!s.studentIds?.length || s.studentIds.some(id => id.toString() === uIdStr));
@@ -1142,7 +1199,6 @@ exports.adminGetStudents = async (req, res) => {
         });
       });
 
-      // Merge tutor-marked daily StudentAttendance scoped to this course (or legacy null courseId)
       const studentDailyAtts = dailyAttendances.filter((a) => {
         if (a.studentId?.toString() !== uIdStr) return false;
         if (a.courseId && cIdStr) return a.courseId.toString() === cIdStr;
@@ -1160,7 +1216,7 @@ exports.adminGetStudents = async (req, res) => {
         attendanceHistory.push({
           sessionId: rec._id,
           sessionCode: 'DAILY',
-          title: `${p.enrolledCourseId?.title || 'Course'} Daily Class`,
+          title: `${courseTitleLabel || 'Course'} Daily Class`,
           scheduledDate: rec.date,
           startTime: 'Tutor Marked',
           endTime: '',
@@ -1174,25 +1230,29 @@ exports.adminGetStudents = async (req, res) => {
       attendanceHistory.sort((a, b) => new Date(b.scheduledDate || 0) - new Date(a.scheduledDate || 0));
 
       const totalMarked = presentCount + absentCount + leaveCount + lateCount;
-      // Default attendance for new student enrollments with 0 marked classes MUST be 0%
       const attendancePercentage = totalMarked > 0
         ? Math.round(((presentCount + leaveCount + lateCount) / totalMarked) * 100)
         : 0;
 
-      studentObj.attendancePercentage = attendancePercentage;
-      studentObj.attendanceStats = {
-        totalClasses: studentSessions.length + studentDailyAtts.length,
-        markedClasses: totalMarked,
-        present: presentCount,
-        absent: absentCount,
-        leave: leaveCount,
-        late: lateCount
+      return {
+        attendancePercentage,
+        attendanceStats: {
+          totalClasses: studentSessions.length + studentDailyAtts.length,
+          markedClasses: totalMarked,
+          present: presentCount,
+          absent: absentCount,
+          leave: leaveCount,
+          late: lateCount
+        },
+        attendanceHistory
       };
-      studentObj.attendanceHistory = attendanceHistory;
+    };
 
-      // 2. Financial & Course Status synchronization strictly per student-course FeePlan
+    profiles.forEach((p) => {
+      const uIdStr = p.userId?._id?.toString();
       const studentPlans = courseFeePlans.filter(fp => fp.studentId?.toString() === uIdStr);
-      // Deduplicate accidental duplicate FeePlans for the same courseId (prefer one with payments / matching profile total)
+
+      // Deduplicate FeePlans per courseId
       const dedupedPlansByCourse = new Map();
       studentPlans.forEach(fp => {
         const key = (fp.courseId ? fp.courseId.toString() : (fp.programName || fp._id.toString())).toLowerCase();
@@ -1219,6 +1279,7 @@ exports.adminGetStudents = async (req, res) => {
         const derivedCourseStatus = fp.courseStatus || (fp.status === 'Discontinued' ? 'Course Discontinued' : (fp.status === 'Completed' && remaining > 0 ? 'Course Completed' : 'Active'));
         return {
           feePlanId: fp._id,
+          studentCode: fp.studentCode || '',
           courseId: fp.courseId || null,
           courseTitle: fp.programName,
           domain: fp.domain || '',
@@ -1231,34 +1292,131 @@ exports.adminGetStudents = async (req, res) => {
         };
       });
 
-      const activePlanEntry = courseEnrollments.find(e =>
-        (cIdStr && e.courseId && e.courseId.toString() === cIdStr) ||
-        (cTitleLower && (e.courseTitle || '').trim().toLowerCase() === cTitleLower)
-      ) || courseEnrollments[0] || null;
+      // Build list of independent course rows for this StudentProfile
+      const enrollmentEntries = [];
+      const seenCourseIds = new Set();
 
-      if (activePlanEntry) {
-        studentObj.feePlanId = activePlanEntry.feePlanId;
-        studentObj.totalCourseFee = activePlanEntry.totalCourseFee;
-        studentObj.downPaymentCollected = activePlanEntry.totalPaid;
-        studentObj.remainingPrincipal = activePlanEntry.remainingBalance;
-        studentObj.monthlyFee = activePlanEntry.monthlyFee;
-        studentObj.feePaymentStatus = activePlanEntry.paymentStatus;
-        studentObj.courseStatus = p.enrollmentStatus && p.enrollmentStatus !== 'Active'
-          ? (p.enrollmentStatus === 'Completed' ? 'Course Completed' : p.enrollmentStatus === 'Discontinued' ? 'Course Discontinued' : p.enrollmentStatus)
-          : activePlanEntry.courseStatus;
-      } else {
-        const fallbackTotal = Number(p.totalCourseFee || 0);
-        const fallbackPaid = Number(p.downPaymentCollected || 0);
-        const fallbackRem = Math.max(0, fallbackTotal - fallbackPaid);
-        studentObj.totalCourseFee = fallbackTotal;
-        studentObj.downPaymentCollected = fallbackPaid;
-        studentObj.remainingPrincipal = fallbackRem;
-        studentObj.feePaymentStatus = p.feePaymentStatus || (fallbackRem === 0 && fallbackTotal > 0 ? 'Paid' : (fallbackPaid > 0 ? 'Partially Paid' : 'Pending'));
-        studentObj.courseStatus = p.enrollmentStatus || 'Active';
+      if (Array.isArray(p.enrolledCourses) && p.enrolledCourses.length > 0) {
+        p.enrolledCourses.forEach((ec) => {
+          const cObj = ec.courseId && typeof ec.courseId === 'object' ? ec.courseId : null;
+          const cid = cObj ? String(cObj._id) : (ec.courseId ? String(ec.courseId) : '');
+          if (!cid || seenCourseIds.has(cid)) return;
+          seenCourseIds.add(cid);
+          enrollmentEntries.push({
+            courseObj: cObj || (p.enrolledCourseId && String(p.enrolledCourseId._id) === cid ? p.enrolledCourseId : null),
+            courseIdStr: cid,
+            tutorObj: ec.assignedTutorId && typeof ec.assignedTutorId === 'object' ? ec.assignedTutorId : p.assignedTutorId,
+            batchObj: ec.batchId && typeof ec.batchId === 'object' ? ec.batchId : p.batchId,
+            ec
+          });
+        });
       }
-      studentObj.courseEnrollments = courseEnrollments;
 
-      return studentObj;
+      if (p.enrolledCourseId) {
+        const pCid = String(p.enrolledCourseId._id || p.enrolledCourseId);
+        if (!seenCourseIds.has(pCid)) {
+          seenCourseIds.add(pCid);
+          enrollmentEntries.push({
+            courseObj: p.enrolledCourseId,
+            courseIdStr: pCid,
+            tutorObj: p.assignedTutorId,
+            batchObj: p.batchId,
+            ec: null
+          });
+        }
+      }
+
+      if (enrollmentEntries.length === 0) {
+        enrollmentEntries.push({
+          courseObj: null,
+          courseIdStr: '',
+          tutorObj: p.assignedTutorId,
+          batchObj: p.batchId,
+          ec: null
+        });
+      }
+
+      enrollmentEntries.forEach((item) => {
+        const cIdStr = item.courseIdStr;
+        if (courseId && cIdStr !== String(courseId)) return;
+
+        const cTitleLabel = item.courseObj?.title || item.ec?.courseName || 'Course';
+        const cTitleLower = cTitleLabel.trim().toLowerCase();
+        const activePlanEntry = courseEnrollments.find(e =>
+          (item.ec?.feePlanId && String(e.feePlanId) === String(item.ec.feePlanId)) ||
+          (cIdStr && e.courseId && e.courseId.toString() === cIdStr) ||
+          (cTitleLower && (e.courseTitle || '').trim().toLowerCase() === cTitleLower)
+        ) || (enrollmentEntries.length === 1 ? courseEnrollments[0] : null);
+
+        const attData = buildCourseAttendance(uIdStr, cIdStr, cTitleLabel);
+        const studentObj = { ...p };
+        studentObj._id = cIdStr ? `${p._id}::${cIdStr}` : String(p._id);
+        studentObj.profileId = p._id;
+        studentObj.enrollmentCourseId = cIdStr || null;
+        studentObj.collegeName = p.studentCollegeId?.name || p.collegeName || '';
+        studentObj.studentCollegeId = p.studentCollegeId?._id || p.studentCollegeId || null;
+        studentObj.enrolledCourseId = item.courseObj || (item.ec?.courseName ? { _id: cIdStr, title: item.ec.courseName } : null);
+        studentObj.assignedTutorId = item.tutorObj || p.assignedTutorId || null;
+        studentObj.batchId = item.batchObj || p.batchId || null;
+        studentObj.studentId = item.ec?.studentId || activePlanEntry?.studentCode || p.studentId || p.userId?.studentId || '—';
+
+        studentObj.attendancePercentage = attData.attendancePercentage;
+        studentObj.attendanceStats = attData.attendanceStats;
+        studentObj.attendanceHistory = attData.attendanceHistory;
+
+        if (activePlanEntry) {
+          studentObj.feePlanId = activePlanEntry.feePlanId;
+          studentObj.totalCourseFee = activePlanEntry.totalCourseFee;
+          studentObj.downPaymentCollected = activePlanEntry.totalPaid;
+          studentObj.remainingPrincipal = activePlanEntry.remainingBalance;
+          studentObj.monthlyFee = activePlanEntry.monthlyFee;
+          studentObj.feePaymentStatus = activePlanEntry.paymentStatus;
+        } else {
+          const fallbackTotal = Number(p.totalCourseFee || 0);
+          const fallbackPaid = Number(p.downPaymentCollected || 0);
+          const fallbackRem = Math.max(0, fallbackTotal - fallbackPaid);
+          studentObj.totalCourseFee = fallbackTotal;
+          studentObj.downPaymentCollected = fallbackPaid;
+          studentObj.remainingPrincipal = fallbackRem;
+          studentObj.feePaymentStatus = p.feePaymentStatus || (fallbackRem === 0 && fallbackTotal > 0 ? 'Paid' : (fallbackPaid > 0 ? 'Partially Paid' : 'Pending'));
+        }
+
+        // Strict manual tutor confirmation rule for Course Completion Status
+        const ecStatus = item.ec?.courseStatus || '';
+        const ecEnrollStatus = item.ec?.enrollmentStatus || '';
+        const isDiscontinued = ecStatus === 'Discontinued' || ecEnrollStatus === 'Discontinued' || ecEnrollStatus === 'Course Discontinued' ||
+          (!item.ec && (p.enrollmentStatus === 'Discontinued' || p.enrollmentStatus === 'Course Discontinued')) ||
+          activePlanEntry?.courseStatus === 'Course Discontinued';
+        const isConfirmedCompleted = Boolean(
+          item.ec?.tutorConfirmedCompleted ||
+          ecStatus === 'Completed' ||
+          ecEnrollStatus === 'Completed' ||
+          ecEnrollStatus === 'Course Completed' ||
+          (!item.ec && (p.enrollmentStatus === 'Completed' || p.enrollmentStatus === 'Course Completed'))
+        );
+        const modDone = Number(item.ec?.completedModulesCount || 0);
+        const modPct = Number(item.ec?.progressPercentage || 0);
+
+        if (isDiscontinued) {
+          studentObj.courseStatus = 'Discontinued';
+        } else if (isConfirmedCompleted) {
+          studentObj.courseStatus = 'Completed';
+        } else if (modDone > 0 || modPct > 0 || ecStatus === 'In Progress') {
+          studentObj.courseStatus = 'In Progress';
+        } else {
+          studentObj.courseStatus = 'Not Started';
+        }
+
+        studentObj.tutorConfirmedCompleted = isConfirmedCompleted;
+        studentObj.completionDate = item.ec?.completionDate || item.ec?.completedAt || null;
+        studentObj.completedByTutorName = item.ec?.completedByTutorName || '';
+        studentObj.completedModulesCount = modDone;
+        studentObj.totalModulesCount = Number(item.ec?.totalModulesCount || 0);
+        studentObj.progressPercentage = modPct;
+        studentObj.courseEnrollments = courseEnrollments;
+
+        formattedStudents.push(studentObj);
+      });
     });
 
     return res.json({ success: true, data: formattedStudents });

@@ -1434,7 +1434,7 @@ exports.getAdminFeeDashboard = async (req, res) => {
       }
 
       studentTable.push({
-        studentId: u.studentId || sp.studentId || '—',
+        studentId: plan?.studentCode || u.studentId || sp.studentId || '—',
         userId: u._id,
         name: u.name,
         email: u.email,
@@ -1514,16 +1514,28 @@ exports.getAdminFeeDashboard = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 // 14. STUDENT COMPLETE FEE PAYMENT HISTORY (Requirement 4)
 // ═══════════════════════════════════════════════════════════════════════════
-// GET /api/payments/student-history/:studentId
+// GET /api/payments/student-history/:studentId?feePlanId=&courseId=&studentCode=
 exports.getStudentFeeHistory = async (req, res) => {
   try {
     const { studentId } = req.params;
+    const { feePlanId, courseId, studentCode } = req.query || {};
+
     let user = null;
     if (typeof studentId === 'string' && studentId.match(/^[0-9a-fA-F]{24}$/)) {
       user = await User.findById(studentId);
     }
     if (!user) {
-      user = await User.findOne({ studentId: String(studentId).trim().toUpperCase() });
+      const codeUpper = String(studentId).trim().toUpperCase();
+      user = await User.findOne({ studentId: codeUpper });
+      if (!user) {
+        const spByCode = await StudentProfile.findOne({
+          $or: [
+            { studentId: codeUpper },
+            { 'enrolledCourses.studentId': codeUpper }
+          ]
+        }).select('userId').lean();
+        if (spByCode?.userId) user = await User.findById(spByCode.userId);
+      }
     }
     if (!user) {
       return res.status(404).json({ success: false, message: 'Student account not found.' });
@@ -1531,13 +1543,86 @@ exports.getStudentFeeHistory = async (req, res) => {
 
     const profile = await StudentProfile.findOne({ userId: user._id })
       .populate('enrolledCourseId', 'title domain durationWeeks durationText durationValue durationUnit totalHours level')
+      .populate('enrolledCourses.courseId', 'title domain durationWeeks durationText durationValue durationUnit totalHours level')
       .populate('assignedTutorId', 'name email');
 
-    const feePlans = await FeePlan.find({ studentId: user._id, category: 'Courses' });
-    const installments = await MonthlyInstallment.find({ studentId: user._id, category: 'Courses' }).sort({ installmentNumber: 1 });
-    const transactions = await PaymentTransaction.find({ studentId: user._id, category: 'Courses' }).sort({ paymentDate: -1 });
-    const receipts = await PaymentReceipt.find({ studentId: user._id, category: 'Courses' }).sort({ paymentDate: -1 });
-    const reminderLogs = await PaymentReminderLog.find({ studentId: user._id, category: 'Courses' }).sort({ createdAt: -1 });
+    // Resolve strict course-level FeePlan when feePlanId, courseId, or studentCode is supplied
+    let targetPlan = null;
+    if (feePlanId && String(feePlanId).match(/^[0-9a-fA-F]{24}$/)) {
+      targetPlan = await FeePlan.findOne({ _id: feePlanId, studentId: user._id }).populate('courseId', 'title domain durationWeeks durationText totalHours');
+    }
+    if (!targetPlan && courseId && String(courseId).match(/^[0-9a-fA-F]{24}$/)) {
+      targetPlan = await FeePlan.findOne({ studentId: user._id, courseId, category: 'Courses' })
+        .sort({ createdAt: -1 })
+        .populate('courseId', 'title domain durationWeeks durationText totalHours');
+    }
+    if (!targetPlan && studentCode) {
+      targetPlan = await FeePlan.findOne({
+        studentId: user._id,
+        studentCode: String(studentCode).trim().toUpperCase(),
+        category: 'Courses'
+      }).sort({ createdAt: -1 }).populate('courseId', 'title domain durationWeeks durationText totalHours');
+    }
+
+    const resolvedCourseId = targetPlan?.courseId?._id || targetPlan?.courseId || (courseId && String(courseId).match(/^[0-9a-fA-F]{24}$/) ? courseId : null);
+
+    let feePlans;
+    let installments;
+    let transactions;
+    let receipts;
+    let reminderLogs;
+
+    if (targetPlan) {
+      feePlans = [targetPlan];
+      const txnScope = resolvedCourseId
+        ? {
+            studentId: user._id,
+            $or: [
+              { feePlanId: targetPlan._id },
+              { feePlanId: null, courseId: resolvedCourseId }
+            ]
+          }
+        : { feePlanId: targetPlan._id };
+
+      [installments, transactions, receipts, reminderLogs] = await Promise.all([
+        MonthlyInstallment.find({ feePlanId: targetPlan._id }).sort({ installmentNumber: 1 }),
+        PaymentTransaction.find(txnScope).sort({ paymentDate: -1 }),
+        PaymentReceipt.find({ feePlanId: targetPlan._id }).sort({ paymentDate: -1 }),
+        PaymentReminderLog.find({ feePlanId: targetPlan._id }).sort({ createdAt: -1 })
+      ]);
+    } else if (resolvedCourseId) {
+      feePlans = await FeePlan.find({ studentId: user._id, courseId: resolvedCourseId, category: 'Courses' });
+      const planIds = feePlans.map(p => p._id);
+      [installments, transactions, receipts, reminderLogs] = await Promise.all([
+        MonthlyInstallment.find({ feePlanId: { $in: planIds } }).sort({ installmentNumber: 1 }),
+        PaymentTransaction.find({ studentId: user._id, courseId: resolvedCourseId, category: 'Courses' }).sort({ paymentDate: -1 }),
+        PaymentReceipt.find({ feePlanId: { $in: planIds } }).sort({ paymentDate: -1 }),
+        PaymentReminderLog.find({ feePlanId: { $in: planIds } }).sort({ createdAt: -1 })
+      ]);
+    } else {
+      feePlans = await FeePlan.find({ studentId: user._id, category: 'Courses' });
+      installments = await MonthlyInstallment.find({ studentId: user._id, category: 'Courses' }).sort({ installmentNumber: 1 });
+      transactions = await PaymentTransaction.find({ studentId: user._id, category: 'Courses' }).sort({ paymentDate: -1 });
+      receipts = await PaymentReceipt.find({ studentId: user._id, category: 'Courses' }).sort({ paymentDate: -1 });
+      reminderLogs = await PaymentReminderLog.find({ studentId: user._id, category: 'Courses' }).sort({ createdAt: -1 });
+    }
+
+    const matchedEnrollment = resolvedCourseId && Array.isArray(profile?.enrolledCourses)
+      ? profile.enrolledCourses.find(ec => ec.courseId && String(ec.courseId._id || ec.courseId) === String(resolvedCourseId))
+      : null;
+
+    const courseDoc = matchedEnrollment?.courseId && typeof matchedEnrollment.courseId === 'object'
+      ? matchedEnrollment.courseId
+      : (targetPlan?.courseId && typeof targetPlan.courseId === 'object' ? targetPlan.courseId : profile?.enrolledCourseId);
+
+    const verifiedPaidSum = transactions
+      .filter(t => t.status === 'Verified')
+      .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const totalCourseFee = Number(targetPlan?.totalAgreedFee || profile?.totalCourseFee || 0);
+    const computedPending = Math.max(0, totalCourseFee - verifiedPaidSum);
+    const computedStatus = totalCourseFee > 0 && computedPending === 0 && verifiedPaidSum > 0
+      ? 'Paid'
+      : (verifiedPaidSum > 0 ? 'Partially Paid' : 'Pending');
 
     return res.json({
       success: true,
@@ -1546,16 +1631,21 @@ exports.getStudentFeeHistory = async (req, res) => {
           id: user._id,
           name: user.name,
           username: user.username,
-          studentId: user.studentId,
+          studentId: matchedEnrollment?.studentId || targetPlan?.studentCode || studentCode || profile?.studentId || user.studentId,
           email: user.email,
           phone: user.phone,
-          course: profile?.enrolledCourseId?.title || 'General Academic Course',
-          courseDuration: profile?.enrolledCourseId?.durationText || (profile?.enrolledCourseId?.durationWeeks ? `${profile.enrolledCourseId.durationWeeks} Weeks` : (profile?.courseDuration || '12 Weeks')),
-          totalHours: profile?.enrolledCourseId?.totalHours || profile?.totalHours || 120,
-          domain: profile?.enrolledCourseId?.domain || '',
-          monthlyFee: profile?.monthlyFee || 2000,
-          feePaymentStatus: profile?.feePaymentStatus || 'Pending',
-          lastPaymentDate: profile?.lastPaymentDate
+          courseId: resolvedCourseId || courseDoc?._id || null,
+          feePlanId: targetPlan?._id || null,
+          course: courseDoc?.title || targetPlan?.programName || 'General Academic Course',
+          courseDuration: courseDoc?.durationText || (courseDoc?.durationWeeks ? `${courseDoc.durationWeeks} Weeks` : (targetPlan?.courseDuration || profile?.courseDuration || '12 Weeks')),
+          totalHours: courseDoc?.totalHours || targetPlan?.totalHours || profile?.totalHours || 120,
+          domain: courseDoc?.domain || targetPlan?.domain || '',
+          monthlyFee: targetPlan?.monthlyInstallmentAmount || profile?.monthlyFee || 2000,
+          totalCourseFee,
+          totalCollected: verifiedPaidSum,
+          remainingPrincipal: computedPending,
+          feePaymentStatus: targetPlan ? computedStatus : (profile?.feePaymentStatus || 'Pending'),
+          lastPaymentDate: transactions[0]?.paymentDate || profile?.lastPaymentDate
         },
         feePlans,
         installments,

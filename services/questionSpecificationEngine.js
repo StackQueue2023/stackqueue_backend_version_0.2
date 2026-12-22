@@ -144,12 +144,14 @@ function generateQuestionSpec({
     ? variationIndex
     : Math.max(0, (Number(taskIndex) || 1) - 1);
 
+  const isProgrammingDomain = ['java', 'python', 'c', 'cpp', 'javascript'].includes(normDomain);
   const questionCategory = classifyQuestionCategory({
     topic: cleanTopicName,
     subtitle: moduleDescription,
     moduleTitle: modTitleCandidate,
     technology: normDomain,
-    evaluationMethod: normDomain === 'conceptual' ? 'conceptual' : ''
+    evaluationMethod: normDomain === 'conceptual' ? 'conceptual' : '',
+    taskType: isProgrammingDomain ? 'coding' : ''
   });
 
   if (normDomain === 'figma') {
@@ -162,7 +164,7 @@ function generateQuestionSpec({
     });
   }
 
-  if (!forceCoding && (questionCategory === 'NON_CODING' || normDomain === 'conceptual')) {
+  if (!forceCoding && !isProgrammingDomain && (questionCategory === 'NON_CODING' || normDomain === 'conceptual')) {
     return buildNonCodingSpec(cleanTopicName, moduleDescription, courseTitle || normDomain, difficulty, vIdx);
   }
 
@@ -342,12 +344,10 @@ function assembleSpec(v, topic, domain, categoryKey) {
     refCode = v.sqlRef || `SELECT name, mark FROM students WHERE mark >= 80 ORDER BY mark DESC;`;
     starterCode = `-- Write your ANSI SQL query here\nSELECT * FROM students;`;
   } else if (domain === 'c') {
-    const sampleOut = (v.samples && v.samples[0]?.out) ? String(v.samples[0].out).replace(/"/g, '\\"').replace(/\n/g, '\\n') : 'OK';
-    refCode = v.cRef || `#include <stdio.h>\n\nint main() {\n    // Reference solution for ${topic}\n    printf("${sampleOut}\\n");\n    return 0;\n}`;
+    refCode = v.cRef || '';
     starterCode = `#include <stdio.h>\n\nint main() {\n    // Write your C code here\n    return 0;\n}`;
   } else if (domain === 'cpp') {
-    const sampleOut = (v.samples && v.samples[0]?.out) ? String(v.samples[0].out).replace(/"/g, '\\"').replace(/\n/g, '\\n') : 'OK';
-    refCode = v.cppRef || `#include <iostream>\nusing namespace std;\n\nint main() {\n    // Reference solution for ${topic}\n    cout << "${sampleOut}" << endl;\n    return 0;\n}`;
+    refCode = v.cppRef || '';
     starterCode = `#include <iostream>\nusing namespace std;\n\nint main() {\n    // Write your C++ code here\n    return 0;\n}`;
   }
 

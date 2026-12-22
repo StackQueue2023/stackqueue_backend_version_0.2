@@ -3,6 +3,11 @@
  * Guarantees 100% consistency between the PDF Report and Data Analytics Dashboard.
  */
 const PDFDocument = require('pdfkit');
+// Ensure Vercel's NFT bundler traces pdfkit's dynamically loaded standard fonts
+try {
+  require('pdfkit/js/standard-fonts/Helvetica.cjs');
+  require('pdfkit/js/standard-fonts/Helvetica-Bold.cjs');
+} catch (_) {}
 const InternshipBatch = require('../models/InternshipBatch');
 const InternshipStudent = require('../models/InternshipStudent');
 
@@ -17,15 +22,93 @@ function formatDurationMs(ms) {
   return `${secs}s`;
 }
 
+function getBatchInsertionTimestampMs(batch) {
+  const raw = batch?.importedAt || batch?.importHistory?.[0]?.importedAt || batch?.createdAt || null;
+  if (!raw) return null;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Sorts batches chronologically by actual insertion date/timestamp (oldest first),
+ * preserving original Google Sheet / session.batchIds insertion order when timestamps
+ * are equal or missing.
+ */
+function sortBatchesChronologically(batches, batchIdOrder = []) {
+  const indexMap = new Map();
+  (Array.isArray(batchIdOrder) ? batchIdOrder : []).forEach((id, idx) => {
+    const key = String(id);
+    if (!indexMap.has(key)) indexMap.set(key, idx);
+  });
+
+  return [...batches].sort((a, b) => {
+    const timeA = getBatchInsertionTimestampMs(a);
+    const timeB = getBatchInsertionTimestampMs(b);
+
+    if (timeA !== null && timeB !== null && timeA !== timeB) {
+      return timeA - timeB;
+    }
+
+    const idA = String(a._id || a.batchId || '');
+    const idB = String(b._id || b.batchId || '');
+    const idxA = indexMap.has(idA) ? indexMap.get(idA) : Number.MAX_SAFE_INTEGER;
+    const idxB = indexMap.has(idB) ? indexMap.get(idB) : Number.MAX_SAFE_INTEGER;
+    if (idxA !== idxB) return idxA - idxB;
+
+    if (timeA === null && timeB !== null) return -1;
+    if (timeA !== null && timeB === null) return 1;
+    return 0;
+  });
+}
+
+/**
+ * Ensures an existing (possibly finalized) snapshot's batches are ordered chronologically
+ * by insertion timestamp without mutating any counts, fees, or totals.
+ */
+async function ensureSnapshotChronologicalOrder(session, snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.batches) || snapshot.batches.length <= 1) {
+    return { snapshot, reordered: false };
+  }
+
+  const batchIds = snapshot.batches.map((b) => b.batchId).filter(Boolean);
+  const dbBatches = batchIds.length > 0
+    ? await InternshipBatch.find({ _id: { $in: batchIds } })
+        .select('_id createdAt importedAt importHistory')
+        .lean()
+    : [];
+  const metaById = new Map(dbBatches.map((b) => [String(b._id), b]));
+
+  const enriched = snapshot.batches.map((row) => {
+    const meta = row.batchId ? metaById.get(String(row.batchId)) : null;
+    return {
+      ...row,
+      createdAt: row.createdAt || meta?.createdAt || null,
+      importedAt: row.importedAt || meta?.importedAt || meta?.importHistory?.[0]?.importedAt || meta?.createdAt || null
+    };
+  });
+
+  const sorted = sortBatchesChronologically(enriched, session?.batchIds || []);
+  const reordered = sorted.some((row, idx) => {
+    const orig = snapshot.batches[idx];
+    return String(row.batchId || row.batchNo) !== String(orig?.batchId || orig?.batchNo);
+  });
+
+  return {
+    snapshot: { ...snapshot, batches: sorted },
+    reordered
+  };
+}
+
 /**
  * Computes consistent batch rows, summary totals, and chart aggregations
  * from actual database records for a given tracking session.
  */
 async function computeSessionSnapshot(session) {
   const batchIdList = Array.isArray(session.batchIds) ? session.batchIds : [];
-  const batches = batchIdList.length > 0
-    ? await InternshipBatch.find({ _id: { $in: batchIdList } }).sort({ courseName: 1, batchCode: 1 }).lean()
+  const rawBatches = batchIdList.length > 0
+    ? await InternshipBatch.find({ _id: { $in: batchIdList } }).lean()
     : [];
+  const batches = sortBatchesChronologically(rawBatches, batchIdList);
 
   const students = batchIdList.length > 0
     ? await InternshipStudent.find({ batchId: { $in: batchIdList } })
@@ -71,7 +154,9 @@ async function computeSessionSnapshot(session) {
       fees: fees !== null ? fees : (studentsCount > 0 ? Math.round(totalAmountInBatch / studentsCount) : null),
       collegeName: b.collegeName || 'Not Available',
       studentsCount,
-      totalAmountInBatch
+      totalAmountInBatch,
+      createdAt: b.createdAt || null,
+      importedAt: b.importedAt || b.importHistory?.[0]?.importedAt || b.createdAt || null
     };
   });
 
@@ -290,6 +375,8 @@ function generateTrackingSessionPdfBuffer(session, snapshot) {
 
 module.exports = {
   formatDurationMs,
+  sortBatchesChronologically,
+  ensureSnapshotChronologicalOrder,
   computeSessionSnapshot,
   generateTrackingSessionPdfBuffer
 };
