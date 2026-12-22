@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 
 const os = require('os');
+const { executeWithPaiza } = require('./remoteSandboxRunner');
 
 const RUNNER_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'scratch_runners') : path.join(__dirname, '..', 'scratch', 'runners');
 try {
@@ -16,7 +17,8 @@ try {
  */
 function checkCompilerAvailable(compilerName) {
   return new Promise((resolve) => {
-    execFile('where.exe', [compilerName], (err, stdout) => {
+    const checker = process.platform === 'win32' ? 'where.exe' : 'which';
+    execFile(checker, [compilerName], (err, stdout) => {
       if (!err && stdout && stdout.trim()) {
         resolve(stdout.trim().split(/\r?\n/)[0]);
       } else {
@@ -175,7 +177,7 @@ print(json.dumps({
 async function runC(code, inputStr = '', timeoutMs = 5000) {
   const gccPath = await checkCompilerAvailable('gcc');
   if (!gccPath) {
-    return fallbackRunC(code, inputStr, false, timeoutMs);
+    return executeWithPaiza({ language: 'c', code, stdin: inputStr || '', timeoutMs });
   }
 
   return new Promise((resolve) => {
@@ -243,7 +245,7 @@ async function runC(code, inputStr = '', timeoutMs = 5000) {
 async function runCpp(code, inputStr = '', timeoutMs = 5000) {
   const gppPath = await checkCompilerAvailable('g++');
   if (!gppPath) {
-    return fallbackRunC(code, inputStr, true, timeoutMs);
+    return executeWithPaiza({ language: 'cpp', code, stdin: inputStr || '', timeoutMs });
   }
 
   return new Promise((resolve) => {

@@ -1,5 +1,5 @@
-const { spawn } = require('child_process');
 const path = require('path');
+const { executePython } = require('./pythonRunnerService');
 
 const DEFAULT_SQL_SCHEMA = `
 CREATE TABLE students (
@@ -47,21 +47,20 @@ INSERT INTO employees VALUES (5, 'David Wilson', 'Marketing', 82000, '2022-11-05
 /**
  * Runs SQL query safely in-memory using Python's built-in sqlite3 engine
  */
-function runSql(query, customSetup = '', timeoutMs = 5000) {
-  return new Promise((resolve) => {
-    const startTime = Date.now();
-    const cleanQuery = (query || '').trim();
+async function runSql(query, customSetup = '', timeoutMs = 5000) {
+  const startTime = Date.now();
+  const cleanQuery = (query || '').trim();
 
-    // Check dangerous patterns
-    if (/attach\s+database|detach\s+database|load_extension|pragma\s+writable_schema/i.test(cleanQuery)) {
-      return resolve({
-        success: false,
-        isSecurityViolation: true,
-        error: 'Security Error: Unauthorized SQLite operation attempted.',
-        output: '',
-        executionTimeMs: 0
-      });
-    }
+  // Check dangerous patterns
+  if (/attach\s+database|detach\s+database|load_extension|pragma\s+writable_schema/i.test(cleanQuery)) {
+    return {
+      success: false,
+      isSecurityViolation: true,
+      error: 'Security Error: Unauthorized SQLite operation attempted.',
+      output: '',
+      executionTimeMs: 0
+    };
+  }
 
     const runnerScript = `
 import sys
@@ -123,65 +122,48 @@ if __name__ == '__main__':
     run()
 `;
 
-    const py = spawn('python', ['-c', runnerScript], { timeout: timeoutMs });
-    let stdout = '';
-    let stderr = '';
+    const pyResult = await executePython({ code: runnerScript, stdin: '', timeoutMs });
+    const executionTimeMs = pyResult.executionTimeMs || (Date.now() - startTime);
 
-    py.stdout.on('data', (d) => { stdout += d.toString(); });
-    py.stderr.on('data', (d) => { stderr += d.toString(); });
+    if (!pyResult.success && !pyResult.output) {
+      return {
+        success: false,
+        isRuntimeError: !pyResult.isRuntimeConfigError,
+        isRuntimeConfigError: Boolean(pyResult.isRuntimeConfigError),
+        error: pyResult.error || 'SQL execution failed',
+        output: '',
+        executionTimeMs
+      };
+    }
 
-    py.on('close', (exitCode) => {
-      const executionTimeMs = Date.now() - startTime;
-      if (exitCode !== 0 && !stdout.trim()) {
-        return resolve({
+    try {
+      const parsed = JSON.parse((pyResult.output || '').trim());
+      if (!parsed.success) {
+        return {
           success: false,
           isRuntimeError: true,
-          error: (stderr || `Python exit code ${exitCode}`).trim(),
+          error: parsed.error,
           output: '',
           executionTimeMs
-        });
+        };
       }
 
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        if (!parsed.success) {
-          return resolve({
-            success: false,
-            isRuntimeError: true,
-            error: parsed.error,
-            output: '',
-            executionTimeMs
-          });
-        }
-
-        // Return tabular representation as stdout
-        return resolve({
-          success: true,
-          output: parsed.tabular || JSON.stringify(parsed.rows),
-          rows: parsed.rows,
-          columns: parsed.columns,
-          count: parsed.count,
-          executionTimeMs
-        });
-      } catch (parseErr) {
-        return resolve({
-          success: true,
-          output: stdout.trim(),
-          executionTimeMs
-        });
-      }
-    });
-
-    py.on('error', (err) => {
-      resolve({
-        success: false,
-        isRuntimeError: true,
-        error: err.message,
-        output: '',
-        executionTimeMs: Date.now() - startTime
-      });
-    });
-  });
+      // Return tabular representation as stdout
+      return {
+        success: true,
+        output: parsed.tabular || JSON.stringify(parsed.rows),
+        rows: parsed.rows,
+        columns: parsed.columns,
+        count: parsed.count,
+        executionTimeMs
+      };
+    } catch (parseErr) {
+      return {
+        success: true,
+        output: (pyResult.output || '').trim(),
+        executionTimeMs
+      };
+    }
 }
 
 module.exports = {

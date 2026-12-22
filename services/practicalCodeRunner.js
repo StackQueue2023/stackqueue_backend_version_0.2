@@ -5,6 +5,7 @@ const path = require('path');
 
 const os = require('os');
 const { executePython } = require('./pythonRunnerService');
+const { executeWithPaiza } = require('./remoteSandboxRunner');
 
 // Temporary directory for sandboxed file runs
 const RUNNER_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'scratch_practical') : path.join(__dirname, '..', 'scratch', 'practical_runners');
@@ -13,6 +14,27 @@ try {
     fs.mkdirSync(RUNNER_DIR, { recursive: true });
   }
 } catch (_) {}
+
+function normalizeErrorMessage(err) {
+  if (err === null || err === undefined) return null;
+  if (typeof err === 'string') return err;
+  if (Array.isArray(err)) {
+    const joined = err.map((item) => normalizeErrorMessage(item)).filter(Boolean).join('\n');
+    return joined || null;
+  }
+  if (typeof err === 'object') {
+    const candidate = err.message ?? err.error ?? err.stderr ?? err.detail;
+    if (candidate !== undefined && candidate !== err) {
+      return normalizeErrorMessage(candidate);
+    }
+    try {
+      return JSON.stringify(err);
+    } catch (_) {
+      return String(err);
+    }
+  }
+  return String(err);
+}
 
 function normalize(str) {
   if (str === null || str === undefined) return '';
@@ -158,11 +180,21 @@ public class Main {
     const startTime = Date.now();
 
     // 1. Compile
-    execFile('javac', [sourcePath], { timeout: 4000 }, (compileErr, cOut, cErr) => {
+    execFile('javac', [sourcePath], { timeout: 4000 }, async (compileErr, cOut, cErr) => {
       if (compileErr) {
         try { fs.rmSync(subDir, { recursive: true, force: true }); } catch (_) {}
+        if (compileErr.code === 'ENOENT') {
+          const remoteRes = await executeWithPaiza({
+            language: 'java',
+            code: fullSource,
+            stdin: inputStr || '',
+            timeoutMs
+          });
+          return resolve(remoteRes);
+        }
         return resolve({
           success: false,
+          isCompilationError: true,
           error: `Compilation Error:\n${(cErr || compileErr.message).trim()}`,
           output: '',
           executionTimeMs: Date.now() - startTime
@@ -201,8 +233,17 @@ public class Main {
         });
       });
 
-      child.on('error', (err) => {
+      child.on('error', async (err) => {
         try { fs.rmSync(subDir, { recursive: true, force: true }); } catch (_) {}
+        if (err && err.code === 'ENOENT') {
+          const remoteRes = await executeWithPaiza({
+            language: 'java',
+            code: fullSource,
+            stdin: inputStr || '',
+            timeoutMs
+          });
+          return resolve(remoteRes);
+        }
         resolve({
           success: false,
           error: `Java Execution Error: ${err.message}`,
@@ -215,26 +256,27 @@ public class Main {
 }
 
 /**
- * 4. C++ Runner (Compiles with g++ if available, else simulated fallback)
+ * 4. C / C++ Runner (Compiles with gcc/g++ if available, else executes in isolated remote sandbox)
  */
-function runCpp(code, inputStr, timeoutMs = 3000) {
+function runCpp(code, inputStr, timeoutMs = 3000, isC = false) {
+  const compiler = isC ? 'gcc' : 'g++';
+  const ext = isC ? 'c' : 'cpp';
   return new Promise((resolve) => {
-    // Check if g++ exists
-    execFile('g++', ['--version'], (checkErr) => {
+    execFile(compiler, ['--version'], async (checkErr) => {
       if (!checkErr) {
-        // g++ available on system
-        const fileId = `cpp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const srcPath = path.join(RUNNER_DIR, `${fileId}.cpp`);
-        const binPath = path.join(RUNNER_DIR, `${fileId}.exe`);
+        const fileId = `${ext}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const srcPath = path.join(RUNNER_DIR, `${fileId}.${ext}`);
+        const binPath = path.join(RUNNER_DIR, `${fileId}${process.platform === 'win32' ? '.exe' : ''}`);
 
         fs.writeFileSync(srcPath, code, 'utf8');
         const startTime = Date.now();
 
-        execFile('g++', [srcPath, '-o', binPath], { timeout: 3500 }, (compErr, cOut, cErr) => {
+        execFile(compiler, [srcPath, '-o', binPath], { timeout: 3500 }, (compErr, cOut, cErr) => {
           if (compErr) {
             try { fs.unlinkSync(srcPath); } catch (_) {}
             return resolve({
               success: false,
+              isCompilationError: true,
               error: `Compilation Error:\n${(cErr || compErr.message).trim()}`,
               output: '',
               executionTimeMs: Date.now() - startTime
@@ -264,28 +306,26 @@ function runCpp(code, inputStr, timeoutMs = 3000) {
             }
             return resolve({ success: true, output: stdout.trim(), executionTimeMs });
           });
+
+          child.on('error', async (err) => {
+            try { fs.unlinkSync(srcPath); fs.unlinkSync(binPath); } catch (_) {}
+            const remoteRes = await executeWithPaiza({
+              language: isC ? 'c' : 'cpp',
+              code,
+              stdin: inputStr || '',
+              timeoutMs
+            });
+            return resolve(remoteRes);
+          });
         });
       } else {
-        // Simulated execution for C++ syntax
-        const startTime = Date.now();
-        // Basic syntax verification: check for #include, main, semicolons, brackets
-        const hasMain = /int\s+main\s*\(/.test(code) || /void\s+main\s*\(/.test(code);
-        const hasIncludes = /#include\s*<.*>/.test(code);
-        if (!hasMain || !hasIncludes) {
-          return resolve({
-            success: false,
-            error: 'Compilation Error: Missing #include header or main() function entry point in C++ program.',
-            output: '',
-            executionTimeMs: 40
-          });
-        }
-
-        // Return simulated success output matching prompt requirements
-        resolve({
-          success: true,
-          output: inputStr ? inputStr.split('').reverse().join('') : 'Program executed successfully.',
-          executionTimeMs: Date.now() - startTime
+        const remoteRes = await executeWithPaiza({
+          language: isC ? 'c' : 'cpp',
+          code,
+          stdin: inputStr || '',
+          timeoutMs
         });
+        return resolve(remoteRes);
       }
     });
   });
@@ -300,6 +340,8 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
   let passedCount = 0;
   let totalTimeMs = 0;
   let compilationError = null;
+  let topLevelError = null;
+  let topStatus = null;
 
   for (let i = 0; i < testCases.length; i++) {
     const tc = testCases[i];
@@ -309,26 +351,49 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
       runResult = await runJava(code, tc.input);
     } else if (lang === 'python') {
       runResult = await runPython(code, tc.input);
+    } else if (lang === 'c') {
+      runResult = await runCpp(code, tc.input, 3000, true);
     } else if (lang === 'cpp' || lang === 'c++') {
-      runResult = await runCpp(code, tc.input);
+      runResult = await runCpp(code, tc.input, 3000, false);
     } else {
       // react or javascript
       runResult = await runJS(code, tc.input);
     }
 
     totalTimeMs += (runResult.executionTimeMs || 0);
+    const errText = normalizeErrorMessage(runResult.error);
+    const outputText = typeof runResult.output === 'string'
+      ? runResult.output
+      : (runResult.output === null || runResult.output === undefined ? '' : String(runResult.output));
 
     if (!runResult.success) {
-      if (runResult.isCompilationError || (runResult.error && runResult.error.includes('Compilation Error'))) {
-        compilationError = runResult.error;
+      const isCompileErr = Boolean(
+        runResult.isCompilationError ||
+        (errText && (errText.includes('Compilation Error') || errText.includes('SyntaxError') || errText.includes('IndentationError')))
+      );
+      if (isCompileErr && !compilationError) {
+        compilationError = errText;
+      }
+      if (!topLevelError && errText) {
+        topLevelError = errText;
+      }
+      if (!topStatus) {
+        topStatus = runResult.isTimeout
+          ? 'TIME_LIMIT_EXCEEDED'
+          : isCompileErr
+          ? 'COMPILATION_ERROR'
+          : runResult.isRuntimeConfigError
+          ? 'ERROR'
+          : 'RUNTIME_ERROR';
       }
       testResults.push({
         caseNumber: i + 1,
         input: tc.input || '',
         expected: tc.expectedOutput || '',
-        actual: runResult.output || '',
+        actual: outputText,
         passed: false,
-        error: runResult.error || 'Execution failed',
+        status: topStatus,
+        error: errText || 'Execution failed',
         isHidden: false,
         executionTimeMs: runResult.executionTimeMs || 0
       });
@@ -338,15 +403,16 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
         caseNumber: i + 1,
         input: tc.input || '',
         expected: '',
-        actual: runResult.output || '',
+        actual: outputText,
         passed: true,
+        status: 'PASSED',
         error: null,
         isHidden: false,
         isCustom: true,
         executionTimeMs: runResult.executionTimeMs || 0
       });
     } else {
-      const actualNorm = normalize(runResult.output);
+      const actualNorm = normalize(outputText);
       const expectedNorm = normalize(tc.expectedOutput);
       const isPassed = actualNorm === expectedNorm;
 
@@ -356,9 +422,10 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
         caseNumber: i + 1,
         input: tc.input || '',
         expected: tc.expectedOutput || '',
-        actual: runResult.output || '',
+        actual: outputText,
         passed: isPassed,
-        error: isPassed ? null : `Output did not match expected.\nExpected: "${tc.expectedOutput}"\nGot: "${runResult.output}"`,
+        status: isPassed ? 'PASSED' : 'WRONG_ANSWER',
+        error: isPassed ? null : `Output did not match expected.\nExpected: "${tc.expectedOutput}"\nGot: "${outputText}"`,
         isHidden: false,
         executionTimeMs: runResult.executionTimeMs || 0
       });
@@ -368,11 +435,13 @@ async function evaluatePracticalCode({ code, language, domain, testCases = [] })
   const allPassed = testCases.length > 0 && passedCount === testCases.length;
 
   return {
+    status: allPassed ? 'ACCEPTED' : (topStatus || 'WRONG_ANSWER'),
     allPassed,
     passedTests: passedCount,
     totalTests: testCases.length,
     executionTimeMs: totalTimeMs,
     compilationError,
+    error: topLevelError,
     testResults
   };
 }

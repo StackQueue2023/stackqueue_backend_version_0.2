@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { executeWithPaiza } = require('./remoteSandboxRunner');
 
 const RUNNER_DIR = process.env.VERCEL
   ? path.join(os.tmpdir(), 'scratch_py_runner')
@@ -289,7 +290,12 @@ async function executePython({ code, stdin = '', timeoutMs = 4000 }) {
     }
   }
 
-  return executeRemoteVercelPython(code, stdin, timeoutMs);
+  const remoteRes = await executeRemoteVercelPython(code, stdin, timeoutMs);
+  if (!remoteRes.isRuntimeConfigError) {
+    return remoteRes;
+  }
+
+  return executeWithPaiza({ language: 'python', code, stdin, timeoutMs });
 }
 
 module.exports = {

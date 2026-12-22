@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { runSql } = require('./sqlExecutionService');
 const { executePython } = require('./pythonRunnerService');
+const { executeWithPaiza } = require('./remoteSandboxRunner');
 const { runC, runCpp } = require('./cCppRunner');
 
 const os = require('os');
@@ -533,9 +534,18 @@ function runJava(code, inputStr, timeoutMs = 5000) {
     const startTime = Date.now();
 
     // Compile Java
-    execFile('javac', [sourcePath], { timeout: 8000 }, (compileErr, cStdout, cStderr) => {
+    execFile('javac', [sourcePath], { timeout: 8000 }, async (compileErr, cStdout, cStderr) => {
       if (compileErr) {
         try { fs.rmSync(subDir, { recursive: true, force: true }); } catch (_) {}
+        if (compileErr.code === 'ENOENT') {
+          const remoteRes = await executeWithPaiza({
+            language: 'java',
+            code: sourceCode,
+            stdin: inputStr || '',
+            timeoutMs
+          });
+          return resolve(remoteRes);
+        }
         const rawErr = (cStderr || cStdout || compileErr.message).trim();
         const cleanErr = rawErr.replace(new RegExp(subDir.replace(/\\/g, '\\\\'), 'g'), '');
         return resolve({
