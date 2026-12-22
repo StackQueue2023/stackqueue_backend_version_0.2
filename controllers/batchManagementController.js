@@ -117,16 +117,32 @@ async function validateStudentsCourseEnrollment(studentUserIds, targetCourseId) 
   }
 
   const profiles = await StudentProfile.find({ userId: { $in: studentUserIds } })
-    .populate('userId', 'name studentId username')
-    .populate('enrolledCourseId', 'title slug category');
+    .populate('userId', 'name studentId username studentType')
+    .populate('enrolledCourseId', 'title slug category')
+    .populate('enrolledCourses.courseId', 'title slug category');
 
   for (const p of profiles) {
+    if (p.userId?.studentType === 'COLLEGE_TRAINING') {
+      const studentName = p.userId?.name || p.studentId || 'Student';
+      return {
+        valid: false,
+        message: `Student '${studentName}' belongs to College Training and cannot be merged into an LMS course batch.`
+      };
+    }
+
     const studentCourseId = p.enrolledCourseId?._id?.toString() || p.enrolledCourseId?.toString();
     const targetCourseIdStr = targetCourse._id.toString();
 
-    // Check if enrolled course matches or if domain matches
-    const courseMatches = studentCourseId === targetCourseIdStr ||
-      (p.domain && targetCourse.slug && p.domain.toLowerCase() === targetCourse.slug.toLowerCase());
+    const hasEnrolledCoursesArr = Array.isArray(p.enrolledCourses) && p.enrolledCourses.length > 0;
+    const matchesInEnrolledCourses = hasEnrolledCoursesArr && p.enrolledCourses.some(ec => {
+      const ecId = ec.courseId?._id?.toString() || ec.courseId?.toString();
+      return ecId === targetCourseIdStr && ec.enrollmentStatus !== 'Discontinued' && ec.courseStatus !== 'Discontinued';
+    });
+
+    const courseMatches =
+      matchesInEnrolledCourses ||
+      studentCourseId === targetCourseIdStr ||
+      (!studentCourseId && !hasEnrolledCoursesArr && p.domain && targetCourse.slug && p.domain.toLowerCase() === targetCourse.slug.toLowerCase());
 
     if (!courseMatches) {
       const studentName = p.userId?.name || p.studentId || 'Student';
@@ -1057,13 +1073,25 @@ exports.createBatch = async (req, res) => {
       }
 
       await StudentProfile.updateMany(
-        { userId: { $in: validStudentUserIds } },
+        { userId: { $in: validStudentUserIds }, enrolledCourseId: courseId },
         {
           $set: {
             batchId: batch._id,
-            enrolledCourseId: courseId,
             assignedTutorId: resolvedTutorId
           }
+        }
+      );
+
+      await StudentProfile.updateMany(
+        { userId: { $in: validStudentUserIds }, 'enrolledCourses.courseId': courseId },
+        {
+          $set: {
+            'enrolledCourses.$[ec].batchId': batch._id,
+            'enrolledCourses.$[ec].assignedTutorId': resolvedTutorId
+          }
+        },
+        {
+          arrayFilters: [{ 'ec.courseId': mongoose.Types.ObjectId.isValid(courseId) ? new mongoose.Types.ObjectId(courseId) : courseId }]
         }
       );
     }
@@ -2148,7 +2176,7 @@ exports.assignCourseToBatchStudents = async (req, res) => {
       mode,
       startDate,
       endDate,
-      sendEmails: sendEmails !== false,
+      sendEmails: sendEmails === true,
       req
     });
 

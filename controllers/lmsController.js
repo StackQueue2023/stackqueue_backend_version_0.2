@@ -1754,55 +1754,28 @@ exports.adminScheduleClass = async (req, res) => {
       });
     }
 
-    // Notify enrolled students via DB Notification & Email
-    const course = await Course.findById(courseId).select('title');
-    const tutor = await User.findById(tutorId).select('name email');
-    const { sendLiveClassReminderEmail } = require('../services/emailService');
-
+    // Notify enrolled students via in-app DB Notification (no email notifications for course batches)
     const dateRangeLabel = effectiveStartDate === effectiveEndDate
       ? effectiveStartDate
       : `${effectiveStartDate} to ${effectiveEndDate} (${createdSessions.length} session${createdSessions.length > 1 ? 's' : ''})`;
 
-    let emailSentCount = 0;
     for (const profile of validProfiles) {
       const u = profile.userId;
       if (!u) continue;
 
-      // In-app notification
       await Notification.create({
         userId: u._id,
         title: 'New Online Class Scheduled',
         message: `Online class for "${title}" on ${dateRangeLabel} from ${startTime} to ${endTime} has been scheduled.`,
         type: 'training_reminder'
       });
-
-      // Email notification (1 consolidated notification email per student covering the scheduled range)
-      if (u.email && sessionType === 'ONLINE') {
-        try {
-          await sendLiveClassReminderEmail({
-            toEmail: u.email,
-            recipientName: u.name,
-            batchName: selectedBatch?.name || '',
-            courseTitle: course?.title || '',
-            tutorName: tutor?.name || '',
-            topic: title.trim(),
-            scheduledDate: dateRangeLabel,
-            startTime,
-            endTime,
-            meetingLink: meetingLink ? meetingLink.trim() : ''
-          });
-          emailSentCount++;
-        } catch (mailErr) {
-          console.error(`[adminScheduleClass] Failed to send email to ${u.email}:`, mailErr.message);
-        }
-      }
     }
 
     const duplicateNotice = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate session(s) skipped)` : '';
 
     return res.status(201).json({
       success: true,
-      message: `Scheduled ${createdSessions.length} class session(s) successfully for "${title}" across ${dateRangeLabel}.${duplicateNotice} Assigned to ${studentIds.length} ONLINE student(s). (${emailSentCount} email notification(s) dispatched)`,
+      message: `Scheduled ${createdSessions.length} class session(s) successfully for "${title}" across ${dateRangeLabel}.${duplicateNotice} Assigned to ${studentIds.length} ONLINE student(s).`,
       data: createdSessions[0] || null,
       createdSessions
     });

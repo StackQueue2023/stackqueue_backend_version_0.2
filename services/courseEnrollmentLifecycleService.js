@@ -50,7 +50,7 @@ exports.assignCourseToBatchStudents = async ({
   mode = 'ONLINE',
   startDate,
   endDate,
-  sendEmails = true
+  sendEmails = false
 }) => {
   if (!batchId || !mongoose.Types.ObjectId.isValid(batchId)) {
     throw new Error('Valid Batch ID is required.');
