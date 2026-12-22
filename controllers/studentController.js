@@ -12,6 +12,8 @@ const Module = require('../models/Module');
 const DomainTask = require('../models/DomainTask');
 const StudentModuleStatus = require('../models/StudentModuleStatus');
 const StudentDomainProgress = require('../models/StudentDomainProgress');
+const InterviewSubmission = require('../models/InterviewSubmission');
+const ProjectSubmission = require('../models/ProjectSubmission');
 const { autoGenerateSyllabusModules } = require('../services/autoSyllabusService');
 const cache = require('../services/cacheService');
 
@@ -175,6 +177,141 @@ exports.getProgress = async (req, res) => {
       });
     }
 
+    const activeCourseId = activeCourse?._id?.toString() || (typeof activeCourse === 'string' ? activeCourse : null);
+    const activeDomainLower = String(activeDomain || '').toLowerCase().trim();
+
+    // 1. Fetch course-scoped Domain Task progress records
+    const sdpFilter = { studentId: studentUserId };
+    if (activeCourseId) {
+      sdpFilter.$or = [
+        { courseId: activeCourseId },
+        { courseId: { $exists: false }, domain: activeDomainLower }
+      ];
+    } else if (activeDomainLower) {
+      sdpFilter.domain = activeDomainLower;
+    }
+
+    const [domainProgressDocs, allInterviewSubs, approvedProjectSubs] = await Promise.all([
+      StudentDomainProgress.find(sdpFilter)
+        .populate('domainTaskId', 'title topic moduleId difficulty')
+        .populate('moduleId', 'title order')
+        .lean(),
+      InterviewSubmission.find({ studentId: studentUserId })
+        .populate('questionId', 'title domain courseId moduleId topic tags targetFeature')
+        .lean(),
+      ProjectSubmission.find({ studentId: studentUserId, status: 'Approved' })
+        .populate('assignmentId', 'courseId domain')
+        .lean()
+    ]);
+
+    // Filter InterviewSubmissions strictly to the selected course/domain
+    const courseInterviewSubs = allInterviewSubs.filter((sub) => {
+      const q = sub.questionId;
+      if (!q) return false;
+      if (activeCourseId && q.courseId) {
+        return String(q.courseId) === String(activeCourseId);
+      }
+      return String(q.domain || '').toLowerCase().trim() === activeDomainLower;
+    });
+
+    // Filter Approved ProjectSubmissions to the selected course when courseId is available
+    const courseProjects = approvedProjectSubs.filter((ps) => {
+      const a = ps.assignmentId;
+      if (!a) return true;
+      if (activeCourseId && a.courseId) {
+        return String(a.courseId) === String(activeCourseId);
+      }
+      if (a.domain && activeDomainLower) {
+        return String(a.domain).toLowerCase().trim() === activeDomainLower;
+      }
+      return true;
+    });
+
+    // 2. Compute genuine metrics from real database records
+    let solvedDomainTasks = 0;
+    let totalAttempts = 0;
+    let passedAttempts = 0;
+    let totalMinutes = 0;
+    const topicStatsMap = new Map(); // topicName -> { attempts, passed }
+
+    const recordTopicAttempt = (topicName, isPass, attemptWeight = 1, passWeight = isPass ? 1 : 0) => {
+      const cleanTopic = String(topicName || '').trim();
+      if (!cleanTopic) return;
+      if (!topicStatsMap.has(cleanTopic)) {
+        topicStatsMap.set(cleanTopic, { attempts: 0, passed: 0 });
+      }
+      const entry = topicStatsMap.get(cleanTopic);
+      entry.attempts += attemptWeight;
+      entry.passed += passWeight;
+    };
+
+    for (const doc of domainProgressDocs) {
+      const subs = Array.isArray(doc.submissions) ? doc.submissions : [];
+      const docAttempts = Math.max(subs.length, doc.attemptCount || 0, doc.status === 'completed' ? 1 : 0);
+      const docPassed = subs.length > 0
+        ? subs.filter((s) => s.status === 'passed').length
+        : (doc.status === 'completed' ? 1 : 0);
+
+      if (doc.status === 'completed') {
+        solvedDomainTasks++;
+      }
+      totalAttempts += docAttempts;
+      passedAttempts += docPassed;
+
+      if (docAttempts > 0) {
+        const startMs = doc.startedAt ? new Date(doc.startedAt).getTime() : null;
+        const endMs = doc.completedAt
+          ? new Date(doc.completedAt).getTime()
+          : (doc.updatedAt ? new Date(doc.updatedAt).getTime() : null);
+        if (startMs && endMs && endMs >= startMs) {
+          const diffMins = Math.round((endMs - startMs) / 60000);
+          totalMinutes += Math.max(1, Math.min(120, diffMins));
+        } else {
+          totalMinutes += 1;
+        }
+      }
+
+      const topicLabel = doc.domainTaskId?.topic || doc.moduleId?.title || doc.domainTaskId?.title;
+      if (docAttempts > 0 && topicLabel) {
+        recordTopicAttempt(topicLabel, docPassed > 0, docAttempts, docPassed);
+      }
+    }
+
+    const solvedInterviewQuestionIds = new Set();
+    for (const sub of courseInterviewSubs) {
+      const isPass = sub.status === 'PASSED' || sub.status === 'Accepted';
+      totalAttempts += 1;
+      if (isPass) {
+        passedAttempts += 1;
+        if (sub.questionId?._id) {
+          solvedInterviewQuestionIds.add(String(sub.questionId._id));
+        }
+      }
+      // Each genuine submission represents at least 1 minute of active problem solving if no separate timer
+      totalMinutes += 1;
+
+      const qTopic = sub.questionId?.topic || (Array.isArray(sub.questionId?.tags) && sub.questionId.tags[0]) || sub.questionId?.title;
+      if (qTopic) {
+        recordTopicAttempt(qTopic, isPass, 1, isPass ? 1 : 0);
+      }
+    }
+
+    const challengesSolved = solvedDomainTasks + solvedInterviewQuestionIds.size;
+    const accuracyRate = totalAttempts > 0 ? Math.min(100, Math.round((passedAttempts / totalAttempts) * 100)) : 0;
+    const projectsSubmitted = courseProjects.length;
+
+    const strongTopics = [];
+    const weakTopics = [];
+    for (const [topicName, tStat] of topicStatsMap.entries()) {
+      if (tStat.attempts < 1) continue;
+      const tAcc = (tStat.passed / tStat.attempts) * 100;
+      if (tAcc >= 70 && tStat.passed >= 1) {
+        strongTopics.push(topicName);
+      } else if (tAcc < 70) {
+        weakTopics.push(topicName);
+      }
+    }
+
     return res.json({
       success: true,
       data: {
@@ -182,9 +319,16 @@ exports.getProgress = async (req, res) => {
         course: activeCourse,
         isCompletedCourse,
         availableCourses,
-        stats: profile ? profile.stats : {},
-        strongTopics: profile ? profile.strongTopics : [],
-        weakTopics: profile ? profile.weakTopics : []
+        stats: {
+          challengesSolved,
+          totalAttempts,
+          passedAttempts,
+          accuracyRate,
+          timeSpentMinutes: totalMinutes,
+          projectsSubmitted
+        },
+        strongTopics,
+        weakTopics
       }
     });
   } catch (error) {

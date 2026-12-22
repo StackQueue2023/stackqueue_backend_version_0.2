@@ -1137,6 +1137,7 @@ exports.submitTask = async (req, res) => {
     };
 
     if (!progress.submissions) progress.submissions = [];
+    progress.attemptCount = (progress.attemptCount || progress.submissions.length || 0) + 1;
     progress.submissions.push({
       code: code || '',
       language: language || task.domain,
