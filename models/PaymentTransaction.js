@@ -124,6 +124,28 @@ const paymentTransactionSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  correctionHistory: [{
+    oldAmount: Number,
+    newAmount: Number,
+    oldPaymentDate: Date,
+    newPaymentDate: Date,
+    oldMethod: String,
+    newMethod: String,
+    oldReferenceId: String,
+    newReferenceId: String,
+    correctedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    correctedByName: String,
+    correctedAt: { type: Date, default: Date.now },
+    reason: { type: String, default: '' }
+  }],
+  lastCorrectedAt: {
+    type: Date,
+    default: null
+  },
+  lastCorrectedByName: {
+    type: String,
+    default: ''
+  },
   isDummy: {
     type: Boolean,
     default: false,

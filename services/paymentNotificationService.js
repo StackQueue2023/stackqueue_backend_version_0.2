@@ -1,25 +1,21 @@
 const crypto = require('crypto');
 const PaymentReminderLog = require('../models/PaymentReminderLog');
 const StudentProfile = require('../models/StudentProfile');
+const { sendGenericEmail } = require('./emailService');
 
 /**
- * Payment Notification Service
- *
- * Implements a development mock email provider / sink for testing.
- * Records all notification dispatches in PaymentReminderLog collection
- * and server logs without dispatching unwanted emails to real user inboxes.
+ * Payment Notification Service — Real SMTP Email Delivery + Persistent Delivery Logs
  */
-
 async function sendPaymentNotification({
   recipientEmail,
   recipientName,
   recipientType = 'Student',
-  category,
+  category = 'Courses',
   programName,
   reminderType,
   amountDue,
   principalDue,
-  lateFeeDue,
+  lateFeeDue = 0,
   dueDate,
   overdueDays = 0,
   installmentId = null,
@@ -28,7 +24,8 @@ async function sendPaymentNotification({
   tutorId = null,
   subject,
   messageBody,
-  isDummy = true
+  htmlBody = null,
+  isDummy = false
 }) {
   if (studentId) {
     const sp = await StudentProfile.findOne({ userId: studentId }).select('studentCategory studentType').lean();
@@ -36,16 +33,34 @@ async function sendPaymentNotification({
       return null;
     }
   }
-  const reminderId = `REM-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-  // Log in dev console
-  console.log(`[Mock Email Sink - Payment Notification]`);
-  console.log(`  To:      ${recipientName} <${recipientEmail}> (${recipientType})`);
-  console.log(`  Type:    ${reminderType}`);
-  console.log(`  Subject: ${subject}`);
-  console.log(`  Program: ${programName} (${category})`);
-  console.log(`  Amount:  ₹${(amountDue || 0).toLocaleString('en-IN')}`);
-  console.log(`  Status:  Delivered (Mock Sink)\n`);
+  const reminderId = `REM-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  let deliveryStatus = 'Sent';
+  let errorMessage = '';
+  let messageId = '';
+
+  const html = htmlBody || `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
+      <h2 style="color: #1e3a8a; margin-top: 0;">STACK QUEUE — Fee Payment Notification</h2>
+      <p style="white-space: pre-line; color: #334155; font-size: 14px; line-height: 1.6;">${String(messageBody || '').replace(/</g, '&lt;')}</p>
+      <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+      <p style="font-size: 12px; color: #64748b;">STACK QUEUE Accounts &amp; Finance Division</p>
+    </div>
+  `;
+
+  try {
+    const result = await sendGenericEmail({
+      toEmail: recipientEmail,
+      subject,
+      text: messageBody,
+      html
+    });
+    messageId = result?.messageId || '';
+  } catch (smtpErr) {
+    deliveryStatus = 'Failed';
+    errorMessage = smtpErr.message || 'SMTP delivery failed';
+    console.error(`[Payment Reminder SMTP Error] To=${recipientEmail}:`, errorMessage);
+  }
 
   try {
     const logEntry = await PaymentReminderLog.create({
@@ -54,7 +69,7 @@ async function sendPaymentNotification({
       feePlanId,
       studentId,
       tutorId,
-      recipientEmail,
+      recipientEmail: recipientEmail || 'unknown@stackqueue.in',
       recipientName,
       recipientType,
       category,
@@ -65,10 +80,12 @@ async function sendPaymentNotification({
       lateFeeDue: lateFeeDue || 0,
       dueDate,
       overdueDays,
-      status: 'Delivered (Mock Sink)',
+      status: deliveryStatus,
+      errorMessage,
+      messageId,
       subject,
       messageBody: messageBody || `Notification for ${reminderType} regarding ${programName}.`,
-      isDummy
+      isDummy: Boolean(isDummy)
     });
 
     return logEntry;
@@ -78,58 +95,93 @@ async function sendPaymentNotification({
   }
 }
 
-/**
- * Dispatch monthly student payment reminder (e.g. 3rd of month or pre-due)
- */
 async function sendMonthlyStudentReminder({ student, installment, feePlan }) {
+  const portalBase = (process.env.CLIENT_URL || 'https://stackqueue.in').replace(/\/$/, '');
+  const paymentPortalUrl = `${portalBase}/#/student/payments`;
   const dueDateStr = new Date(installment.dueDate).toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'short',
-    year: 'numeric'
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata'
   });
   const pDue = Math.max(0, (installment.principalAmount || 0) - (installment.principalPaid || 0));
-  const lDue = Math.max(0, (installment.lateFeeAccrued || 0) - (installment.lateFeePaid || 0));
-  const total = pDue + lDue;
+  const studentCode = student.studentId || feePlan.studentCode || '';
+  const instNum = installment.installmentNumber || 1;
+
+  const subject = `[STACK QUEUE] Monthly Fee Reminder — Installment #${instNum} (${feePlan.programName})`;
+  const messageBody = [
+    `Dear ${student.name || feePlan.studentName},`,
+    '',
+    `This is your monthly payment reminder from STACK QUEUE.`,
+    '',
+    `Student Name: ${student.name || feePlan.studentName}`,
+    `Student ID: ${studentCode}`,
+    `Course Name: ${feePlan.programName}`,
+    `Installment Number: #${instNum}`,
+    `Outstanding Amount: ₹${pDue.toLocaleString('en-IN')}`,
+    `Payment Due Date: ${dueDateStr}`,
+    `Student Payment Portal: ${paymentPortalUrl}`,
+    '',
+    `Please complete your payment before the due date.`,
+    '',
+    `Thank you,`,
+    `STACK QUEUE Accounts & Finance Division`
+  ].join('\n');
 
   return sendPaymentNotification({
-    recipientEmail: student.email || feePlan.studentEmail || 'student@stackqueue.demo',
+    recipientEmail: student.email || feePlan.studentEmail,
     recipientName: student.name || feePlan.studentName,
     recipientType: 'Student',
-    category: feePlan.category,
+    category: feePlan.category || 'Courses',
     programName: feePlan.programName,
-    reminderType: 'Monthly Pre-Due',
-    amountDue: total,
+    reminderType: 'Monthly 2nd Reminder',
+    amountDue: pDue,
     principalDue: pDue,
-    lateFeeDue: lDue,
     dueDate: installment.dueDate,
-    overdueDays: 0,
+    overdueDays: installment.overdueDays || 0,
     installmentId: installment._id,
     feePlanId: feePlan._id,
     studentId: student._id || feePlan.studentId,
-    subject: `[STACK QUEUE] Monthly Fee Installment Reminder – ${feePlan.programName} (Due: ${dueDateStr})`,
-    messageBody: `Dear ${student.name},\n\nYour monthly fee installment for ${feePlan.programName} is due on ${dueDateStr}.\nPrincipal Amount: ₹${pDue.toLocaleString('en-IN')}\nTotal Payable: ₹${total.toLocaleString('en-IN')}\n\nPlease submit your payment via the student portal.`
+    subject,
+    messageBody,
+    isDummy: false
   });
 }
 
-/**
- * Dispatch payment receipt notification
- */
 async function sendPaymentReceiptNotification({ receipt, student, transaction }) {
+  const portalBase = (process.env.CLIENT_URL || 'https://stackqueue.in').replace(/\/$/, '');
+  const paymentPortalUrl = `${portalBase}/#/student/payments`;
+  const subject = `[STACK QUEUE] Official Payment Receipt #${receipt.receiptNumber} — ₹${Number(receipt.amountReceived || 0).toLocaleString('en-IN')}`;
+  const messageBody = [
+    `Dear ${student.name || receipt.studentName},`,
+    '',
+    `We have verified your fee payment for ${receipt.programName}.`,
+    `Receipt Number: ${receipt.receiptNumber}`,
+    `Amount Paid: ₹${Number(receipt.amountReceived || 0).toLocaleString('en-IN')}`,
+    `Remaining Principal: ₹${Number(receipt.remainingPrincipal || 0).toLocaleString('en-IN')}`,
+    `Reference: ${transaction?.referenceId || receipt.paymentReference || 'N/A'}`,
+    `View E-Receipt: ${paymentPortalUrl}`,
+    '',
+    `Thank you,`,
+    `STACK QUEUE Accounts & Finance Division`
+  ].join('\n');
+
   return sendPaymentNotification({
-    recipientEmail: student.email || receipt.studentEmail || 'student@stackqueue.demo',
+    recipientEmail: student.email || receipt.studentEmail,
     recipientName: student.name || receipt.studentName,
     recipientType: 'Student',
-    category: receipt.category,
+    category: receipt.category || 'Courses',
     programName: receipt.programName,
     reminderType: 'Payment Receipt',
-    amountDue: receipt.remainingPrincipal,
-    principalDue: receipt.remainingPrincipal,
-    lateFeeDue: receipt.outstandingLateFees,
-    dueDate: receipt.nextDueDate,
-    overdueDays: 0,
-    studentId: student._id || receipt.studentId,
-    subject: `[STACK QUEUE] Official Fee Receipt #${receipt.receiptNumber} – ${receipt.programName}`,
-    messageBody: `Dear ${student.name},\n\nWe have verified your payment of ₹${receipt.amountReceived.toLocaleString('en-IN')} for ${receipt.programName}.\nReceipt Number: ${receipt.receiptNumber}\nRemaining Balance: ₹${receipt.remainingPrincipal.toLocaleString('en-IN')}\n\nThank you for keeping your academic account in good standing.`
+    amountDue: receipt.remainingPrincipal || 0,
+    principalDue: receipt.remainingPrincipal || 0,
+    dueDate: receipt.nextDueDate || new Date(),
+    installmentId: receipt.installmentId,
+    feePlanId: receipt.feePlanId,
+    studentId: receipt.studentId,
+    subject,
+    messageBody,
+    isDummy: false
   });
 }
 

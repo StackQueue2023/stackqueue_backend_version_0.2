@@ -487,6 +487,28 @@ exports.sendEnquiryReplyToStudent = async ({ toEmail, studentName, subject, orig
   }
 };
 
+exports.sendGenericEmail = async ({ toEmail, subject, html, text }) => {
+  if (!toEmail || !String(toEmail).includes('@')) {
+    throw new Error('Invalid recipient email address.');
+  }
+  const activeTransporter = createTransporter();
+  const fromAddress = process.env.SMTP_FROM || process.env.SMTP_USER;
+  if (!fromAddress || !process.env.SMTP_HOST) {
+    throw new Error('SMTP is not configured on this server.');
+  }
+  const info = await activeTransporter.sendMail({
+    from: `"${APP_NAME}" <${fromAddress}>`,
+    to: String(toEmail).trim(),
+    subject,
+    text,
+    html
+  });
+  if (info.rejected && info.rejected.length > 0) {
+    throw new Error(`SMTP rejected recipient: ${info.rejected.join(', ')}`);
+  }
+  return { success: true, messageId: info.messageId || '' };
+};
+
 exports.verifySMTPConnection = () => {
   return new Promise((resolve) => {
     transporter.verify((err, success) => {

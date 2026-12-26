@@ -1,26 +1,63 @@
 const mongoose = require('mongoose');
 const FeePlan = require('../models/FeePlan');
 const MonthlyInstallment = require('../models/MonthlyInstallment');
+const PaymentTransaction = require('../models/PaymentTransaction');
 const StudentProfile = require('../models/StudentProfile');
 const User = require('../models/User');
 const Course = require('../models/Course');
 const Notification = require('../models/Notification');
-const { sendPaymentNotification } = require('./paymentNotificationService');
+const {
+  sendPaymentNotification,
+  sendMonthlyStudentReminder
+} = require('./paymentNotificationService');
 
 let schedulerTimer = null;
 let initialDelayTimer = null;
 let isProcessing = false;
 
 /**
- * Fee Reminder & Monthly Billing Cycle Engine
- * 
- * Rules:
- * 1. Default monthly fee: ₹2,000.
- * 2. Active students with enrolled courses must have active FeePlans and current MonthlyInstallments.
- * 3. 3 days before monthly due date -> Send "3 Days Before Due" reminder.
- * 4. On due date if pending -> Send "Due Date Reminder".
- * 5. After due date if pending -> Send "Overdue Follow-Up" reminder.
- * 6. When paid -> reminders stop for that cycle and the next month's payment record is automatically generated.
+ * Returns { year, month (1-12), day (1-31) } in Asia/Kolkata timezone.
+ */
+function getISTDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(date).split('-');
+  return {
+    year: Number(parts[0]),
+    month: Number(parts[1]),
+    day: Number(parts[2])
+  };
+}
+
+/**
+ * Returns the last calendar day of (year, month 1-12) at 12:00 UTC (17:30 IST).
+ * Handles 28/29 Feb leap years, 30, and 31 automatically.
+ */
+function getMonthEndDate(year, month) {
+  return new Date(Date.UTC(year, month, 0, 12, 0, 0));
+}
+
+/**
+ * Returns the 2nd calendar day of (year, month 1-12) at 12:00 UTC (17:30 IST).
+ */
+function get2ndOfMonthDate(year, month) {
+  return new Date(Date.UTC(year, month - 1, 2, 12, 0, 0));
+}
+
+/**
+ * Returns the 2nd calendar day of the month following (year, month 1-12).
+ */
+function getNextMonth2ndDate(year, month) {
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  return get2ndOfMonthDate(nextYear, nextMonth);
+}
+
+/**
+ * Sequential Monthly Billing, Carry-Forward & 2nd-of-Month Reminder Engine (Asia/Kolkata)
  */
 async function checkAndSendFeeReminders() {
   if (mongoose.connection.readyState !== 1) {
@@ -33,249 +70,144 @@ async function checkAndSendFeeReminders() {
 
   try {
     const now = new Date();
-    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const ist = getISTDateParts(now);
+    const currentCycle = `${ist.year}-${String(ist.month).padStart(2, '0')}`;
 
-    // 1. Fetch strictly LMS course student profiles (completely exclude College Training students)
     const studentProfiles = await StudentProfile.find({
-      studentType: 'LMS',
-      enrolledCourseId: { $ne: null },
+      studentType: { $in: ['LMS', 'BOTH'] },
       collegeId: null
     }).populate('userId').populate('enrolledCourseId');
 
     const results = {
-      processedStudents: 0,
+      processedPlans: 0,
+      carriedForwardCount: 0,
       remindersSent: 0,
-      newInstallmentsCreated: 0,
-      errors: []
+      remindersFailed: 0,
+      newInstallmentsCreated: 0
     };
 
-    for (const profile of studentProfiles) {
-      const user = profile.userId;
-      const course = profile.enrolledCourseId;
-      if (!user || user.role !== 'student' || user.isActive === false) continue;
-      // Strictly exclude college training students
-      if (profile.studentType !== 'LMS' || profile.collegeId) continue;
-      if (user.studentCategory === 'TRAINING_TEMPORARY' || user.studentType === 'TRAINING_TEMPORARY' || user.studentType === 'COLLEGE_TRAINING') continue;
-      if (!course) continue;
+    const profileByUserId = new Map();
+    for (const p of studentProfiles) {
+      if (p.userId && p.userId.role === 'student' && p.userId.isActive !== false) {
+        if (p.userId.studentCategory === 'TRAINING_TEMPORARY' || p.userId.studentType === 'COLLEGE_TRAINING') continue;
+        profileByUserId.set(String(p.userId._id), p);
+      }
+    }
 
-      results.processedStudents++;
+    const activeFeePlans = await FeePlan.find({
+      studentId: { $in: Array.from(profileByUserId.keys()) },
+      category: 'Courses',
+      status: 'Active',
+      isDummy: { $ne: true }
+    });
 
-      const monthlyFee = profile.monthlyFee || 2000;
-      const courseTitle = course.title || 'Academic Course';
-      const courseDomain = course.domain || '';
+    for (const feePlan of activeFeePlans) {
+      const profile = profileByUserId.get(String(feePlan.studentId));
+      const user = profile?.userId;
+      if (!user) continue;
 
-      // Find or create active FeePlan for this student & course
-      let feePlan = await FeePlan.findOne({
-        studentId: user._id,
-        courseId: course._id,
-        status: 'Active'
-      });
-
-      if (!feePlan) {
-        const planCount = await FeePlan.countDocuments();
-        const planId = `FP-${user.studentId || 'STU'}-${Date.now().toString().slice(-4)}-${planCount + 1}`;
-        feePlan = await FeePlan.create({
-          planId,
-          studentId: user._id,
-          studentName: user.name,
-          studentCode: user.studentId || 'STU1001',
-          studentEmail: user.email,
-          category: 'Courses',
-          programId: course._id,
-          courseId: course._id,
-          domain: courseDomain,
-          programName: courseTitle,
-          programCode: `CRS-${courseTitle.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase()}`,
-          batchId: profile.batchId || null,
-          assignedTutorId: profile.assignedTutorId || null,
-          totalAgreedFee: monthlyFee * 12,
-          monthlyInstallmentAmount: monthlyFee,
-          numberOfInstallments: 12,
-          billingFrequency: 'Monthly',
-          billingStartDate: profile.createdAt || new Date(),
-          status: 'Active',
-          isDummy: false
-        });
+      const verifiedTxns = await PaymentTransaction.find({ feePlanId: feePlan._id, status: 'Verified' }).select('amount').lean();
+      const verifiedPaid = verifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      const totalAgreed = Number(feePlan.totalAgreedFee || 0);
+      const remainingBalance = totalAgreed > 0 ? Math.max(0, totalAgreed - verifiedPaid) : Number(feePlan.remainingBalance || 0);
+      if (remainingBalance <= 0 || feePlan.paymentStatus === 'Paid') {
+        await MonthlyInstallment.updateMany(
+          { feePlanId: feePlan._id, status: { $in: ['Pending', 'Unpaid', 'Partially Paid', 'Carried Forward'] } },
+          { status: 'Stopped' }
+        );
+        continue;
       }
 
-      // Find current pending or latest installment
+      results.processedPlans++;
+      const monthlyFee = Math.min(feePlan.monthlyInstallmentAmount || profile.monthlyFee || 2000, remainingBalance);
+
+      // Find the SINGLE active pending/carried-forward installment for this enrollment
       let activeInstallment = await MonthlyInstallment.findOne({
         feePlanId: feePlan._id,
-        status: { $in: ['Pending', 'Partially Paid', 'Unpaid'] }
+        isDummy: { $ne: true },
+        status: { $in: ['Pending', 'Partially Paid', 'Unpaid', 'Carried Forward'] }
       }).sort({ installmentNumber: 1 });
 
-      // If no pending installment exists, check if any installment exists at all
-      if (!activeInstallment) {
+      // If no pending installment exists at all, create ONLY the current month's installment if none paid this cycle
+      if (!activeInstallment && monthlyFee > 0) {
         const latestInstallment = await MonthlyInstallment.findOne({
           feePlanId: feePlan._id
         }).sort({ installmentNumber: -1 });
 
-        if (!latestInstallment) {
-          // Generate Month 1 Installment (due 30 days from enrollment or next billing cycle)
-          const dueDate = new Date(todayMidnight);
-          dueDate.setDate(dueDate.getDate() + 30);
+        const nextNum = latestInstallment ? latestInstallment.installmentNumber + 1 : 1;
+        const dueDate = getMonthEndDate(ist.year, ist.month);
+        const instCount = await MonthlyInstallment.countDocuments();
+        const installmentId = `INST-${feePlan.studentCode || user.studentId || 'STU'}-${String(nextNum).padStart(2, '0')}-${instCount + 1}`;
 
-          const instCount = await MonthlyInstallment.countDocuments();
-          const installmentId = `INST-${user.studentId || 'STU'}-01-${instCount + 1}`;
-
-          activeInstallment = await MonthlyInstallment.create({
-            installmentId,
-            feePlanId: feePlan._id,
-            studentId: user._id,
-            studentName: user.name,
-            studentCode: user.studentId || 'STU1001',
-            category: 'Courses',
-            programName: courseTitle,
-            courseId: course._id,
-            domain: courseDomain,
-            installmentNumber: 1,
-            dueDate,
-            principalAmount: monthlyFee,
-            principalPaid: 0,
-            status: 'Pending',
-            isDummy: false
-          });
-          results.newInstallmentsCreated++;
-        }
+        activeInstallment = await MonthlyInstallment.findOneAndUpdate(
+          { feePlanId: feePlan._id, installmentNumber: nextNum },
+          {
+            $setOnInsert: {
+              installmentId,
+              feePlanId: feePlan._id,
+              studentId: user._id,
+              studentName: user.name,
+              studentCode: feePlan.studentCode || user.studentId || 'STU1001',
+              category: 'Courses',
+              programName: feePlan.programName,
+              courseId: feePlan.courseId,
+              domain: feePlan.domain || '',
+              installmentNumber: nextNum,
+              dueDate,
+              principalAmount: monthlyFee,
+              principalPaid: 0,
+              status: 'Pending',
+              isDummy: false
+            }
+          },
+          { upsert: true, new: true }
+        );
+        results.newInstallmentsCreated++;
       }
 
-      // If we have an active pending installment, check reminder rules
-      if (activeInstallment && activeInstallment.status !== 'Paid') {
-        const dueDate = new Date(activeInstallment.dueDate);
-        const dueMidnight = new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate());
-        const diffMs = dueMidnight.getTime() - todayMidnight.getTime();
-        const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24)); // e.g. 3 = due in 3 days, 0 = due today, -2 = 2 days overdue
+      if (!activeInstallment || activeInstallment.status === 'Paid') continue;
 
-        const dueDateFormatted = dueMidnight.toLocaleDateString('en-IN', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric'
+      const pendingAmount = Math.max(0, (activeInstallment.principalAmount || 0) - (activeInstallment.principalPaid || 0));
+      if (pendingAmount <= 0) continue;
+
+      // CARRY-FORWARD RULE:
+      // If the installment's due month is strictly earlier than current IST month, carry forward the SAME installment
+      const dueParts = getISTDateParts(new Date(activeInstallment.dueDate));
+      const isPastMonth = dueParts.year < ist.year || (dueParts.year === ist.year && dueParts.month < ist.month);
+
+      if (isPastMonth) {
+        const prevMonthStr = `${dueParts.year}-${String(dueParts.month).padStart(2, '0')}`;
+        activeInstallment.dueDate = get2ndOfMonthDate(ist.year, ist.month);
+        activeInstallment.status = 'Carried Forward';
+        activeInstallment.carriedForwardFromMonth = prevMonthStr;
+        await activeInstallment.save();
+        results.carriedForwardCount++;
+      }
+
+      // 2ND-OF-MONTH EMAIL REMINDER RULE (Asia/Kolkata day === 2):
+      if (ist.day === 2 && activeInstallment.lastReminderCycle !== currentCycle) {
+        const log = await sendMonthlyStudentReminder({
+          student: user,
+          installment: activeInstallment,
+          feePlan
         });
 
-        const pendingAmount = Math.max(0, (activeInstallment.principalAmount || monthlyFee) - (activeInstallment.principalPaid || 0));
+        if (log && log.status === 'Sent') {
+          activeInstallment.lastReminderCycle = currentCycle;
+          activeInstallment.lastReminderDate = now;
+          activeInstallment.reminderCount = (activeInstallment.reminderCount || 0) + 1;
+          await activeInstallment.save();
 
-        // RULE 1: Send reminder 3 days before due date
-        if (diffDays === 3) {
-          const alreadySent = activeInstallment.lastReminderType === '3 Days Before Due' &&
-            activeInstallment.lastReminderDate &&
-            new Date(activeInstallment.lastReminderDate).toDateString() === now.toDateString();
+          await Notification.create({
+            userId: user._id,
+            title: 'Monthly Fee Payment Reminder',
+            message: `Installment #${activeInstallment.installmentNumber} of ₹${pendingAmount.toLocaleString('en-IN')} for ${feePlan.programName} is due.`,
+            type: 'fee_reminder'
+          });
 
-          if (!alreadySent) {
-            await sendPaymentNotification({
-              recipientEmail: user.email || feePlan.studentEmail,
-              recipientName: user.name,
-              recipientType: 'Student',
-              category: 'Courses',
-              programName: courseTitle,
-              reminderType: 'Monthly Pre-Due',
-              amountDue: pendingAmount,
-              principalDue: pendingAmount,
-              dueDate: activeInstallment.dueDate,
-              overdueDays: 0,
-              installmentId: activeInstallment._id,
-              feePlanId: feePlan._id,
-              studentId: user._id,
-              subject: `[STACK QUEUE] Course Fee Reminder: ₹${pendingAmount.toLocaleString('en-IN')} Due in 3 Days (${dueDateFormatted})`,
-              messageBody: `Dear ${user.name},\n\nThis is a friendly reminder that your monthly course fee of ₹${pendingAmount.toLocaleString('en-IN')} for ${courseTitle} is due on ${dueDateFormatted}.\n\nPlease arrange for payment via UPI, Bank Transfer, or Cash.\n\nThank you,\nSTACK QUEUE Administration`,
-              isDummy: false
-            });
-
-            await Notification.create({
-              userId: user._id,
-              title: 'Fee Payment Due in 3 Days',
-              message: `Your monthly course fee of ₹${pendingAmount.toLocaleString('en-IN')} for ${courseTitle} is due on ${dueDateFormatted}.`,
-              type: 'fee_reminder'
-            });
-
-            activeInstallment.lastReminderDate = now;
-            activeInstallment.lastReminderType = 'Monthly Pre-Due';
-            activeInstallment.reminderCount = (activeInstallment.reminderCount || 0) + 1;
-            await activeInstallment.save();
-            results.remindersSent++;
-          }
-        }
-        // RULE 2: Send reminder on due date
-        else if (diffDays === 0) {
-          const alreadySent = activeInstallment.lastReminderType === 'Due Date Reminder' &&
-            activeInstallment.lastReminderDate &&
-            new Date(activeInstallment.lastReminderDate).toDateString() === now.toDateString();
-
-          if (!alreadySent) {
-            await sendPaymentNotification({
-              recipientEmail: user.email || feePlan.studentEmail,
-              recipientName: user.name,
-              recipientType: 'Student',
-              category: 'Courses',
-              programName: courseTitle,
-              reminderType: 'Due Date Reminder',
-              amountDue: pendingAmount,
-              principalDue: pendingAmount,
-              dueDate: activeInstallment.dueDate,
-              overdueDays: 0,
-              installmentId: activeInstallment._id,
-              feePlanId: feePlan._id,
-              studentId: user._id,
-              subject: `[STACK QUEUE] URGENT: Monthly Course Fee Due Today (₹${pendingAmount.toLocaleString('en-IN')})`,
-              messageBody: `Dear ${user.name},\n\nToday (${dueDateFormatted}) is the due date for your monthly course fee of ₹${pendingAmount.toLocaleString('en-IN')} for ${courseTitle}.\n\nPlease complete your fee payment today to ensure uninterrupted course access.\n\nThank you,\nSTACK QUEUE Administration`,
-              isDummy: false
-            });
-
-            await Notification.create({
-              userId: user._id,
-              title: 'Fee Payment Due Today',
-              message: `Today is the due date for your ₹${pendingAmount.toLocaleString('en-IN')} fee for ${courseTitle}. Please submit payment.`,
-              type: 'fee_reminder'
-            });
-
-            activeInstallment.lastReminderDate = now;
-            activeInstallment.lastReminderType = 'Due Date Reminder';
-            activeInstallment.reminderCount = (activeInstallment.reminderCount || 0) + 1;
-            await activeInstallment.save();
-            results.remindersSent++;
-          }
-        }
-        // RULE 3: Send follow-up reminder after due date if still pending
-        else if (diffDays < 0) {
-          const overdueDays = Math.abs(diffDays);
-          // Send follow up every 3 days during overdue
-          const hoursSinceLastReminder = activeInstallment.lastReminderDate
-            ? (now.getTime() - new Date(activeInstallment.lastReminderDate).getTime()) / (1000 * 60 * 60)
-            : 999;
-
-          if (hoursSinceLastReminder >= 48) {
-            await sendPaymentNotification({
-              recipientEmail: user.email || feePlan.studentEmail,
-              recipientName: user.name,
-              recipientType: 'Student',
-              category: 'Courses',
-              programName: courseTitle,
-              reminderType: 'Overdue Notice',
-              amountDue: pendingAmount,
-              principalDue: pendingAmount,
-              dueDate: activeInstallment.dueDate,
-              overdueDays,
-              installmentId: activeInstallment._id,
-              feePlanId: feePlan._id,
-              studentId: user._id,
-              subject: `[STACK QUEUE] OVERDUE Notice: Course Fee Payment (${overdueDays} Day(s) Overdue - ₹${pendingAmount.toLocaleString('en-IN')})`,
-              messageBody: `Dear ${user.name},\n\nYour monthly course fee payment of ₹${pendingAmount.toLocaleString('en-IN')} for ${courseTitle} was due on ${dueDateFormatted} and is now ${overdueDays} day(s) overdue.\n\nPlease clear your pending balance immediately.\n\nThank you,\nSTACK QUEUE Administration`,
-              isDummy: false
-            });
-
-            await Notification.create({
-              userId: user._id,
-              title: 'Course Fee Payment Overdue',
-              message: `Your course fee of ₹${pendingAmount.toLocaleString('en-IN')} is ${overdueDays} day(s) overdue. Please clear dues.`,
-              type: 'fee_reminder'
-            });
-
-            activeInstallment.lastReminderDate = now;
-            activeInstallment.lastReminderType = 'Overdue Notice';
-            activeInstallment.overdueDays = overdueDays;
-            activeInstallment.reminderCount = (activeInstallment.reminderCount || 0) + 1;
-            await activeInstallment.save();
-            results.remindersSent++;
-          }
+          results.remindersSent++;
+        } else {
+          results.remindersFailed++;
         }
       }
     }
@@ -292,46 +224,65 @@ async function checkAndSendFeeReminders() {
 }
 
 /**
- * Automatically generate the next month's installment record when current installment is paid
+ * Sequential next-month installment generator:
+ * Called ONLY after an installment is genuinely verified as Paid and remaining balance > 0.
+ * Schedules the next installment for the 2nd of the following month.
  */
-async function generateNextMonthInstallment(feePlanId, completedInstallmentNumber, completedDueDate) {
+async function generateNextMonthInstallment(feePlanId, completedInstallmentNumber, completedDueDate, remainingPlanBalance = null) {
   if (mongoose.connection.readyState !== 1) return null;
   try {
     const feePlan = await FeePlan.findById(feePlanId);
-    if (!feePlan || feePlan.status !== 'Active') return null;
+    if (!feePlan || feePlan.status !== 'Active' || feePlan.paymentStatus === 'Paid') return null;
+
+    const verifiedTxns = await PaymentTransaction.find({ feePlanId: feePlan._id, status: 'Verified' }).select('amount').lean();
+    const verifiedPaid = verifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const totalAgreed = Number(feePlan.totalAgreedFee || 0);
+    const dbRemaining = totalAgreed > 0 ? Math.max(0, totalAgreed - verifiedPaid) : 0;
+
+    const remBalance = remainingPlanBalance !== null
+      ? Math.min(Number(remainingPlanBalance), totalAgreed > 0 ? dbRemaining : Number(remainingPlanBalance))
+      : dbRemaining;
+
+    if (remBalance <= 0) return null;
+
+    // Ensure no other active pending installment already exists for this FeePlan
+    const existingPending = await MonthlyInstallment.findOne({
+      feePlanId,
+      status: { $in: ['Pending', 'Partially Paid', 'Unpaid', 'Carried Forward'] }
+    });
+    if (existingPending) return existingPending;
 
     const nextNumber = completedInstallmentNumber + 1;
-    // Check if next installment already exists
-    const existing = await MonthlyInstallment.findOne({
-      feePlanId,
-      installmentNumber: nextNumber
-    });
-
-    if (existing) return existing;
-
-    const nextDueDate = new Date(completedDueDate || Date.now());
-    nextDueDate.setMonth(nextDueDate.getMonth() + 1);
+    const baseParts = getISTDateParts(completedDueDate ? new Date(completedDueDate) : new Date());
+    const nextDueDate = getNextMonth2ndDate(baseParts.year, baseParts.month);
+    const nextAmount = Math.min(feePlan.monthlyInstallmentAmount || 2000, remBalance);
 
     const instCount = await MonthlyInstallment.countDocuments();
     const installmentId = `INST-${feePlan.studentCode || 'STU'}-${String(nextNumber).padStart(2, '0')}-${instCount + 1}`;
 
-    const newInstallment = await MonthlyInstallment.create({
-      installmentId,
-      feePlanId: feePlan._id,
-      studentId: feePlan.studentId,
-      studentName: feePlan.studentName,
-      studentCode: feePlan.studentCode,
-      category: feePlan.category || 'Courses',
-      programName: feePlan.programName,
-      courseId: feePlan.courseId,
-      domain: feePlan.domain,
-      installmentNumber: nextNumber,
-      dueDate: nextDueDate,
-      principalAmount: feePlan.monthlyInstallmentAmount || 2000,
-      principalPaid: 0,
-      status: 'Pending',
-      isDummy: false
-    });
+    const newInstallment = await MonthlyInstallment.findOneAndUpdate(
+      { feePlanId: feePlan._id, installmentNumber: nextNumber },
+      {
+        $setOnInsert: {
+          installmentId,
+          feePlanId: feePlan._id,
+          studentId: feePlan.studentId,
+          studentName: feePlan.studentName,
+          studentCode: feePlan.studentCode,
+          category: feePlan.category || 'Courses',
+          programName: feePlan.programName,
+          courseId: feePlan.courseId,
+          domain: feePlan.domain,
+          installmentNumber: nextNumber,
+          dueDate: nextDueDate,
+          principalAmount: nextAmount,
+          principalPaid: 0,
+          status: 'Pending',
+          isDummy: false
+        }
+      },
+      { upsert: true, new: true }
+    );
 
     return newInstallment;
   } catch (err) {
@@ -349,7 +300,6 @@ function initFeeReminderScheduler() {
     return;
   }
 
-  // Run once shortly after startup
   initialDelayTimer = setTimeout(() => {
     initialDelayTimer = null;
     checkAndSendFeeReminders().catch(err => {
@@ -357,14 +307,13 @@ function initFeeReminderScheduler() {
     });
   }, 10000);
 
-  // Run every 6 hours
   schedulerTimer = setInterval(() => {
     checkAndSendFeeReminders().catch(err => {
       if (mongoose.connection.readyState === 1) console.error('Scheduled fee reminder check error:', err);
     });
   }, 6 * 60 * 60 * 1000);
 
-  console.log('[Scheduler] Monthly Fee Reminder Engine initialized (checking every 6 hours).');
+  console.log('[Scheduler] Sequential Monthly Fee & 2nd-of-Month Reminder Engine initialized.');
 }
 
 function stopFeeReminderScheduler() {
@@ -375,14 +324,16 @@ function stopFeeReminderScheduler() {
   if (schedulerTimer) {
     clearInterval(schedulerTimer);
     schedulerTimer = null;
-    isProcessing = false;
-    console.log('[Scheduler] Monthly Fee Reminder Engine stopped.');
   }
 }
 
 module.exports = {
+  initFeeReminderScheduler,
+  stopFeeReminderScheduler,
   checkAndSendFeeReminders,
   generateNextMonthInstallment,
-  initFeeReminderScheduler,
-  stopFeeReminderScheduler
+  getISTDateParts,
+  getMonthEndDate,
+  get2ndOfMonthDate,
+  getNextMonth2ndDate
 };

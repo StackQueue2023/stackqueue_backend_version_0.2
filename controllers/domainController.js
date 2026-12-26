@@ -354,7 +354,7 @@ exports.getDomainAnalytics = async (req, res) => {
 
     const statuses = await StudentModuleStatus.find({ studentId: req.user._id });
     const statusMap = {};
-    statuses.forEach(s => { statusMap[s.moduleId.toString()] = s.status; });
+    statuses.forEach(s => { if (s.moduleId) statusMap[s.moduleId.toString()] = s.status; });
 
     const moduleStats = await Promise.all(modules.map(async (mod) => {
       const modTotal = await DomainTask.countDocuments({ moduleId: mod._id, isActive: true });
@@ -486,20 +486,24 @@ exports.getModules = async (req, res) => {
 
     const dtTotalByMod = {};
     domainTasks.forEach(t => {
+      if (!t.moduleId) return;
       const mId = t.moduleId.toString();
       dtTotalByMod[mId] = (dtTotalByMod[mId] || 0) + 1;
     });
 
     const dtDoneSetByMod = {};
     completedDomainProgress.forEach(p => {
+      if (!p.moduleId) return;
       const mId = p.moduleId.toString();
       if (!dtDoneSetByMod[mId]) dtDoneSetByMod[mId] = new Set();
-      dtDoneSetByMod[mId].add(p.taskId.toString());
+      const taskKey = p.taskId || p.questionId || p._id;
+      if (taskKey) dtDoneSetByMod[mId].add(taskKey.toString());
     });
 
     const mqTotalByMod = {};
     const mqDoneByMod = {};
     modQuestions.forEach(q => {
+      if (!q.moduleId) return;
       const mId = q.moduleId.toString();
       mqTotalByMod[mId] = (mqTotalByMod[mId] || 0) + 1;
       if (solvedModQuestionSet.has(q._id.toString())) {
@@ -508,7 +512,7 @@ exports.getModules = async (req, res) => {
     });
 
     const statusMap = {};
-    statuses.forEach(s => { statusMap[s.moduleId.toString()] = s.status; });
+    statuses.forEach(s => { if (s.moduleId) statusMap[s.moduleId.toString()] = s.status; });
 
     const modulesWithStatus = modules.map(mod => {
       const m = mod.toObject ? mod.toObject() : { ...mod };

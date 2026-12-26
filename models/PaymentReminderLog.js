@@ -60,7 +60,8 @@ const paymentReminderLogSchema = new mongoose.Schema({
       'Payment Verification Notice',
       'Payment Receipt',
       'Overdue Notice',
-      'Tutor Escalation'
+      'Tutor Escalation',
+      'Monthly 2nd Reminder'
     ],
     required: true
   },
@@ -91,7 +92,15 @@ const paymentReminderLogSchema = new mongoose.Schema({
   status: {
     type: String,
     enum: ['Delivered (Mock Sink)', 'Sent', 'Failed'],
-    default: 'Delivered (Mock Sink)'
+    default: 'Sent'
+  },
+  errorMessage: {
+    type: String,
+    default: ''
+  },
+  messageId: {
+    type: String,
+    default: ''
   },
   subject: {
     type: String,

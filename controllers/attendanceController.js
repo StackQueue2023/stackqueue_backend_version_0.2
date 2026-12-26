@@ -330,6 +330,37 @@ exports.submitStudentLeave = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Leave date and reason are required.' });
     }
 
+    // Validate leaveDate against today's date in Asia/Kolkata timezone (prevent past-date bypass)
+    const todayIST = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+
+    let normalizedLeaveDateStr = '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(leaveDate).trim())) {
+      normalizedLeaveDateStr = String(leaveDate).trim();
+    } else {
+      const parsed = new Date(leaveDate);
+      if (isNaN(parsed.getTime())) {
+        return res.status(400).json({ success: false, message: 'Invalid leave date format.' });
+      }
+      normalizedLeaveDateStr = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(parsed);
+    }
+
+    if (normalizedLeaveDateStr < todayIST) {
+      return res.status(400).json({
+        success: false,
+        message: 'Leave cannot be requested for past dates. Please select today or a future date.'
+      });
+    }
+
     // Find assigned tutor & batch if exists
     const profile = await StudentProfile.findOne({ userId: studentId });
     let tutorId = profile?.assignedTutorId || profile?.assignedTutor || null;

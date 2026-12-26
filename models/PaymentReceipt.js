@@ -79,6 +79,18 @@ const paymentReceiptSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  totalCourseFee: {
+    type: Number,
+    default: 0
+  },
+  previousVerifiedPayments: {
+    type: Number,
+    default: 0
+  },
+  totalAmountPaid: {
+    type: Number,
+    default: 0
+  },
   remainingPrincipal: {
     type: Number,
     default: 0

@@ -90,9 +90,17 @@ const monthlyInstallmentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['Paid', 'Partially Paid', 'Pending', 'Unpaid', 'Stopped'],
+    enum: ['Paid', 'Partially Paid', 'Pending', 'Unpaid', 'Carried Forward', 'Stopped'],
     default: 'Pending',
     index: true
+  },
+  carriedForwardFromMonth: {
+    type: String,
+    default: ''
+  },
+  lastReminderCycle: {
+    type: String,
+    default: ''
   },
   lastReminderDate: {
     type: Date
@@ -129,6 +137,8 @@ monthlyInstallmentSchema.virtual('totalAmountDue').get(function () {
   const lPending = Math.max(0, (this.lateFeeAccrued || 0) - (this.lateFeePaid || 0) - (this.lateFeeWaived || 0));
   return pPending + lPending;
 });
+
+monthlyInstallmentSchema.index({ feePlanId: 1, installmentNumber: 1 }, { unique: true });
 
 monthlyInstallmentSchema.set('toJSON', { virtuals: true });
 monthlyInstallmentSchema.set('toObject', { virtuals: true });

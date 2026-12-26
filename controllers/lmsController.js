@@ -290,8 +290,7 @@ async function ensureStudentFeePlanAndInstallment({
     }
   }
 
-  // 7. Generate Installment Schedule for remainingPrincipal
-  // Delete existing Pending/Unpaid installments for this feePlan to avoid duplicate records
+  // 7. Sequential Installment Schedule: Create ONLY ONE active installment for the current month (deadline = month-end in IST)
   await MonthlyInstallment.deleteMany({
     feePlanId: feePlan._id,
     status: { $in: ['Pending', 'Unpaid'] }
@@ -299,45 +298,45 @@ async function ensureStudentFeePlanAndInstallment({
 
   const generatedInstallments = [];
   if (remainingPrincipal > 0) {
-    let remainingToSchedule = remainingPrincipal;
-    let instNum = 1;
-    const baseDate = new Date();
+    const { getISTDateParts, getMonthEndDate } = require('../services/feeReminderScheduler');
+    const ist = getISTDateParts(new Date());
+    const dueDate = getMonthEndDate(ist.year, ist.month);
+    const existingPaidCount = await MonthlyInstallment.countDocuments({
+      feePlanId: feePlan._id,
+      status: 'Paid'
+    });
+    const instNum = existingPaidCount + 1;
+    const amountForInst = Math.min(agreedMonthly, remainingPrincipal);
     const instCount = await MonthlyInstallment.countDocuments();
+    const installmentId = `INST-${studentCode}-${String(instNum).padStart(2, '0')}-${instCount + 1}`;
 
-    while (remainingToSchedule > 0) {
-      // If final installment, take exact remainder so total never exceeds remainingPrincipal
-      const amountForInst = (remainingToSchedule < agreedMonthly || instNum === numInstallments)
-        ? remainingToSchedule
-        : agreedMonthly;
-
-      const dueDate = new Date(baseDate.getFullYear(), baseDate.getMonth() + instNum, feePlan.monthlyDueDay || 3);
-      const installmentId = `INST-${studentCode}-${String(instNum).padStart(2, '0')}-${instCount + instNum}`;
-
-      const inst = await MonthlyInstallment.create({
-        installmentId,
-        feePlanId: feePlan._id,
-        studentId: user._id,
-        studentName: user.name,
-        studentCode,
-        category: 'Courses',
-        programName: courseTitle,
-        courseId,
-        domain: courseDomain,
-        installmentNumber: instNum,
-        dueDate,
-        principalAmount: amountForInst,
-        principalPaid: 0,
-        lateFeeAccrued: 0,
-        lateFeePaid: 0,
-        lateFeeWaived: 0,
-        status: 'Pending',
-        isDummy: false
-      });
-
-      generatedInstallments.push(inst);
-      remainingToSchedule -= amountForInst;
-      instNum++;
-    }
+    const inst = await MonthlyInstallment.findOneAndUpdate(
+      { feePlanId: feePlan._id, installmentNumber: instNum },
+      {
+        $setOnInsert: {
+          installmentId,
+          feePlanId: feePlan._id,
+          studentId: user._id,
+          studentName: user.name,
+          studentCode,
+          category: 'Courses',
+          programName: courseTitle,
+          courseId,
+          domain: courseDomain,
+          installmentNumber: instNum,
+          dueDate,
+          principalAmount: amountForInst,
+          principalPaid: 0,
+          lateFeeAccrued: 0,
+          lateFeePaid: 0,
+          lateFeeWaived: 0,
+          status: 'Pending',
+          isDummy: false
+        }
+      },
+      { upsert: true, new: true }
+    );
+    generatedInstallments.push(inst);
   }
 
   return { feePlan, installments: generatedInstallments };
@@ -1149,7 +1148,8 @@ exports.adminGetStudents = async (req, res) => {
         .sort({ createdAt: 1 })
         .lean(),
       PaymentTransaction.find({ studentId: { $in: lmsUserIds }, category: 'Courses', status: 'Verified' })
-        .select('studentId feePlanId courseId programName amount')
+        .select('studentId feePlanId courseId programName amount paymentDate paymentMethod referenceId installmentId notes createdAt lastCorrectedAt')
+        .sort({ paymentDate: 1, createdAt: 1 })
         .lean()
     ]);
 
@@ -1277,6 +1277,11 @@ exports.adminGetStudents = async (req, res) => {
         const remaining = fp.paymentStatus === 'Paid' ? 0 : Math.max(0, totalAgreed - paid);
         const derivedPayStatus = fp.paymentStatus || (remaining === 0 && totalAgreed > 0 ? 'Paid' : (paid > 0 ? 'Partially Paid' : 'Pending'));
         const derivedCourseStatus = fp.courseStatus || (fp.status === 'Discontinued' ? 'Course Discontinued' : (fp.status === 'Completed' && remaining > 0 ? 'Course Completed' : 'Active'));
+
+        const initialTxn = txns.find(t => !t.installmentId || /Initial Down Payment/i.test(t.notes || '')) || txns[0] || null;
+        const initialAmt = initialTxn ? Number(initialTxn.amount || 0) : Number(fp.downPaymentCollected || 0);
+        const subsequentPaid = Math.max(0, txnPaid - (initialTxn ? Number(initialTxn.amount || 0) : 0));
+
         return {
           feePlanId: fp._id,
           studentCode: fp.studentCode || '',
@@ -1288,7 +1293,14 @@ exports.adminGetStudents = async (req, res) => {
           totalPaid: paid,
           remainingBalance: remaining,
           paymentStatus: derivedPayStatus,
-          courseStatus: derivedCourseStatus
+          courseStatus: derivedCourseStatus,
+          initialTransactionId: initialTxn?._id || null,
+          initialPaymentAmount: initialAmt,
+          initialPaymentDate: initialTxn?.paymentDate || fp.billingStartDate || fp.createdAt || null,
+          initialPaymentMethod: initialTxn?.paymentMethod || 'Cash',
+          initialPaymentReference: initialTxn?.referenceId || '',
+          subsequentVerifiedPaid: subsequentPaid,
+          lastCorrectedAt: initialTxn?.lastCorrectedAt || null
         };
       });
 
@@ -1371,6 +1383,13 @@ exports.adminGetStudents = async (req, res) => {
           studentObj.remainingPrincipal = activePlanEntry.remainingBalance;
           studentObj.monthlyFee = activePlanEntry.monthlyFee;
           studentObj.feePaymentStatus = activePlanEntry.paymentStatus;
+          studentObj.initialTransactionId = activePlanEntry.initialTransactionId;
+          studentObj.initialPaymentAmount = activePlanEntry.initialPaymentAmount;
+          studentObj.initialPaymentDate = activePlanEntry.initialPaymentDate;
+          studentObj.initialPaymentMethod = activePlanEntry.initialPaymentMethod;
+          studentObj.initialPaymentReference = activePlanEntry.initialPaymentReference;
+          studentObj.subsequentVerifiedPaid = activePlanEntry.subsequentVerifiedPaid;
+          studentObj.lastCorrectedAt = activePlanEntry.lastCorrectedAt;
         } else {
           const fallbackTotal = Number(p.totalCourseFee || 0);
           const fallbackPaid = Number(p.downPaymentCollected || 0);
@@ -1379,6 +1398,13 @@ exports.adminGetStudents = async (req, res) => {
           studentObj.downPaymentCollected = fallbackPaid;
           studentObj.remainingPrincipal = fallbackRem;
           studentObj.feePaymentStatus = p.feePaymentStatus || (fallbackRem === 0 && fallbackTotal > 0 ? 'Paid' : (fallbackPaid > 0 ? 'Partially Paid' : 'Pending'));
+          studentObj.initialTransactionId = null;
+          studentObj.initialPaymentAmount = fallbackPaid;
+          studentObj.initialPaymentDate = p.lastPaymentDate || p.createdAt || null;
+          studentObj.initialPaymentMethod = 'Cash';
+          studentObj.initialPaymentReference = '';
+          studentObj.subsequentVerifiedPaid = 0;
+          studentObj.lastCorrectedAt = null;
         }
 
         // Strict manual tutor confirmation rule for Course Completion Status
@@ -2736,9 +2762,12 @@ exports.adminDeleteStudent = async (req, res) => {
   try {
     const { id } = req.params; // Can be StudentProfile _id OR User _id
 
-    let profile = await StudentProfile.findById(id);
-    if (!profile) {
-      profile = await StudentProfile.findOne({ userId: id });
+    const rawId = String(id || '').split('::')[0];
+    const compositeCourseId = String(id || '').includes('::') ? String(id).split('::')[1] : null;
+
+    let profile = mongoose.Types.ObjectId.isValid(rawId) ? await StudentProfile.findById(rawId) : null;
+    if (!profile && mongoose.Types.ObjectId.isValid(rawId)) {
+      profile = await StudentProfile.findOne({ userId: rawId });
     }
 
     let userId = profile ? profile.userId : id;
@@ -2809,9 +2838,12 @@ exports.adminUpdateStudent = async (req, res) => {
       phone
     } = req.body;
 
-    let profile = await StudentProfile.findById(id);
-    if (!profile) {
-      profile = await StudentProfile.findOne({ userId: id });
+    const rawId = String(id || '').split('::')[0];
+    const compositeCourseId = String(id || '').includes('::') ? String(id).split('::')[1] : null;
+
+    let profile = mongoose.Types.ObjectId.isValid(rawId) ? await StudentProfile.findById(rawId) : null;
+    if (!profile && mongoose.Types.ObjectId.isValid(rawId)) {
+      profile = await StudentProfile.findOne({ userId: rawId });
     }
 
     if (!profile) {
@@ -2933,7 +2965,223 @@ exports.adminUpdateStudent = async (req, res) => {
       targetPlan = await FeePlan.findOne({ studentId: user._id, courseId: targetCourseObjId, category: 'Courses' }).sort({ createdAt: 1 });
     }
 
-    if (requestedPayStatus && ['Paid', 'Fully Paid', 'Paid in Full', 'Partially Paid', 'Pending', 'Payment Pending'].includes(requestedPayStatus)) {
+    // Initial Payment Correction & Recalculation (Admin-only, preserves original paymentDate & audit history)
+    const hasInitialPaymentEdit =
+      req.body.totalCourseFee !== undefined ||
+      req.body.initialAmountPaid !== undefined ||
+      req.body.initialPaymentDate !== undefined ||
+      req.body.initialPaymentMethod !== undefined ||
+      req.body.initialPaymentReference !== undefined;
+
+    if (hasInitialPaymentEdit && targetPlan) {
+      const newTotalCourseFee = req.body.totalCourseFee !== undefined
+        ? Number(req.body.totalCourseFee)
+        : Number(targetPlan.totalAgreedFee || 0);
+
+      if (isNaN(newTotalCourseFee) || newTotalCourseFee < 0) {
+        return res.status(400).json({ success: false, message: 'Total Course Fee cannot be negative.' });
+      }
+
+      const planVerifiedTxns = await PaymentTransaction.find({
+        feePlanId: targetPlan._id,
+        status: 'Verified'
+      }).sort({ paymentDate: 1, createdAt: 1 });
+
+      let initialTxn = null;
+      if (req.body.initialTransactionId && mongoose.Types.ObjectId.isValid(req.body.initialTransactionId)) {
+        initialTxn = planVerifiedTxns.find(t => String(t._id) === String(req.body.initialTransactionId)) || null;
+      }
+      if (!initialTxn) {
+        initialTxn = planVerifiedTxns.find(t => !t.installmentId || /Initial Down Payment/i.test(t.notes || '')) || planVerifiedTxns[0] || null;
+      }
+
+      const newInitialAmt = req.body.initialAmountPaid !== undefined
+        ? Number(req.body.initialAmountPaid)
+        : (initialTxn ? Number(initialTxn.amount || 0) : Number(targetPlan.downPaymentCollected || 0));
+
+      if (isNaN(newInitialAmt) || newInitialAmt < 0) {
+        return res.status(400).json({ success: false, message: 'Initial Amount Paid cannot be negative.' });
+      }
+
+      const otherVerifiedPaid = planVerifiedTxns
+        .filter(t => !initialTxn || String(t._id) !== String(initialTxn._id))
+        .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+
+      if (newInitialAmt + otherVerifiedPaid > newTotalCourseFee) {
+        return res.status(400).json({
+          success: false,
+          message: `Total verified payments (₹${(newInitialAmt + otherVerifiedPaid).toLocaleString('en-IN')}) cannot exceed Total Course Fee (₹${newTotalCourseFee.toLocaleString('en-IN')}).`
+        });
+      }
+
+      const newMethod = req.body.initialPaymentMethod || initialTxn?.paymentMethod || 'Cash';
+      const newRef = req.body.initialPaymentReference !== undefined
+        ? String(req.body.initialPaymentReference).trim()
+        : (initialTxn?.referenceId || `CORR-${Date.now().toString().slice(-6)}`);
+
+      // Preserve original paymentDate unless admin explicitly provided a different YYYY-MM-DD
+      let resolvedPayDate = initialTxn?.paymentDate || new Date();
+      if (req.body.initialPaymentDate) {
+        const origYmd = initialTxn?.paymentDate
+          ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(initialTxn.paymentDate))
+          : '';
+        if (String(req.body.initialPaymentDate).trim() !== origYmd) {
+          resolvedPayDate = new Date(`${String(req.body.initialPaymentDate).trim()}T12:00:00+05:30`);
+        }
+      }
+
+      if (initialTxn) {
+        const oldAmount = Number(initialTxn.amount || 0);
+        const oldDate = initialTxn.paymentDate;
+        const oldMethod = initialTxn.paymentMethod;
+        const oldRef = initialTxn.referenceId;
+        const changed = oldAmount !== newInitialAmt ||
+          (resolvedPayDate && oldDate && new Date(resolvedPayDate).getTime() !== new Date(oldDate).getTime()) ||
+          oldMethod !== newMethod ||
+          oldRef !== newRef;
+
+        if (changed) {
+          if (!initialTxn.correctionHistory) initialTxn.correctionHistory = [];
+          initialTxn.correctionHistory.push({
+            oldAmount,
+            newAmount: newInitialAmt,
+            oldPaymentDate: oldDate,
+            newPaymentDate: resolvedPayDate,
+            oldMethod,
+            newMethod,
+            oldReferenceId: oldRef,
+            newReferenceId: newRef,
+            correctedBy: req.user?._id,
+            correctedByName: req.user?.name || 'Administrator',
+            correctedAt: new Date(),
+            reason: req.body.correctionReason || 'Admin Initial Payment Correction'
+          });
+          initialTxn.lastCorrectedAt = new Date();
+          initialTxn.lastCorrectedByName = req.user?.name || 'Administrator';
+        }
+
+        if (newInitialAmt === 0) {
+          initialTxn.status = 'Reversed';
+          initialTxn.amount = 0.01; // keep positive schema min while Reversed so it's excluded from Verified sums
+        } else {
+          initialTxn.amount = newInitialAmt;
+          initialTxn.principalAllocated = newInitialAmt;
+        }
+        initialTxn.paymentDate = resolvedPayDate;
+        initialTxn.paymentMethod = newMethod;
+        initialTxn.referenceId = newRef || initialTxn.referenceId;
+        await initialTxn.save();
+
+        await PaymentReceipt.updateMany(
+          { transactionId: initialTxn._id },
+          {
+            $set: {
+              amountReceived: newInitialAmt,
+              principalAmount: newInitialAmt,
+              paymentDate: resolvedPayDate,
+              paymentMethod: newMethod,
+              paymentReference: newRef || initialTxn.referenceId
+            }
+          }
+        );
+      } else if (newInitialAmt > 0) {
+        const txnCount = await PaymentTransaction.countDocuments();
+        const studentCodeStr = targetPlan.studentCode || profile.studentId || user.studentId || 'STU';
+        const txnIdStr = `TXN-DP-${studentCodeStr}-${Date.now().toString().slice(-4)}-${txnCount + 1}`;
+        initialTxn = await PaymentTransaction.create({
+          transactionId: txnIdStr,
+          installmentId: null,
+          feePlanId: targetPlan._id,
+          studentId: user._id,
+          studentName: user.name,
+          category: 'Courses',
+          programName: targetPlan.programName,
+          courseId: targetPlan.courseId,
+          domain: targetPlan.domain || '',
+          amount: newInitialAmt,
+          principalAllocated: newInitialAmt,
+          lateFeeAllocated: 0,
+          paymentDate: resolvedPayDate,
+          paymentMethod: newMethod,
+          referenceId: newRef || `DP-${Date.now().toString().slice(-6)}`,
+          status: 'Verified',
+          recordedBy: req.user?._id,
+          recordedByName: req.user?.name || 'Administrator',
+          verifiedBy: req.user?._id,
+          verifiedByName: req.user?.name || 'Administrator',
+          verifiedAt: new Date(),
+          notes: 'Initial Down Payment (Admin Entry)',
+          isDummy: false
+        });
+      }
+
+      // Recompute cumulative balances & repair all receipts chronologically for this FeePlan
+      const refreshedVerified = await PaymentTransaction.find({
+        feePlanId: targetPlan._id,
+        status: 'Verified'
+      }).sort({ paymentDate: 1, createdAt: 1 });
+
+      let runningPaid = 0;
+      for (const txn of refreshedVerified) {
+        const amt = Number(txn.amount || 0);
+        const prevPaid = runningPaid;
+        runningPaid += amt;
+        const prevBal = Math.max(0, newTotalCourseFee - prevPaid);
+        const remBal = Math.max(0, newTotalCourseFee - runningPaid);
+        await PaymentReceipt.updateMany(
+          { transactionId: txn._id },
+          {
+            $set: {
+              totalCourseFee: newTotalCourseFee,
+              previousVerifiedPayments: prevPaid,
+              totalAmountPaid: runningPaid,
+              previousBalance: prevBal,
+              remainingPrincipal: remBal,
+              totalAmountPayable: remBal,
+              ...(remBal === 0 ? { nextDueDate: null } : {})
+            }
+          }
+        );
+      }
+
+      const finalRem = Math.max(0, newTotalCourseFee - runningPaid);
+      const autoPayStatus = finalRem === 0 && newTotalCourseFee > 0
+        ? 'Paid'
+        : (runningPaid > 0 ? 'Partially Paid' : 'Pending');
+
+      targetPlan.totalAgreedFee = newTotalCourseFee;
+      targetPlan.downPaymentCollected = newInitialAmt;
+      targetPlan.totalPaid = runningPaid;
+      targetPlan.remainingBalance = finalRem;
+      targetPlan.paymentStatus = autoPayStatus;
+      await targetPlan.save();
+
+      if (!profile.enrolledCourseId || !targetPlan.courseId || profile.enrolledCourseId.toString() === targetPlan.courseId.toString()) {
+        profile.totalCourseFee = newTotalCourseFee;
+        profile.downPaymentCollected = runningPaid;
+        profile.remainingPrincipal = finalRem;
+        profile.feePaymentStatus = autoPayStatus;
+      }
+
+      // Sync active pending installment amount/status
+      if (finalRem === 0) {
+        await MonthlyInstallment.updateMany(
+          { feePlanId: targetPlan._id, status: { $in: ['Pending', 'Unpaid', 'Partially Paid', 'Carried Forward'] } },
+          { status: 'Paid' }
+        );
+      } else {
+        const activeInst = await MonthlyInstallment.findOne({
+          feePlanId: targetPlan._id,
+          status: { $in: ['Pending', 'Unpaid', 'Partially Paid', 'Carried Forward'] }
+        }).sort({ installmentNumber: 1 });
+        if (activeInst && activeInst.principalAmount - activeInst.principalPaid > finalRem) {
+          activeInst.principalAmount = activeInst.principalPaid + finalRem;
+          await activeInst.save();
+        }
+      }
+    }
+
+    if (requestedPayStatus && !hasInitialPaymentEdit && ['Paid', 'Fully Paid', 'Paid in Full', 'Partially Paid', 'Pending', 'Payment Pending'].includes(requestedPayStatus)) {
       const normalizedPayStatus = (requestedPayStatus === 'Fully Paid' || requestedPayStatus === 'Paid in Full')
         ? 'Paid'
         : requestedPayStatus === 'Payment Pending'

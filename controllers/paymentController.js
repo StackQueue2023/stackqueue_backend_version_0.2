@@ -757,12 +757,21 @@ exports.recordPayment = async (req, res) => {
           );
         }
 
-        // 2. Automatically generate next month's payment record (Requirement 3)
-        nextInstallment = await generateNextMonthInstallment(
-          feePlan._id,
-          installment.installmentNumber,
-          installment.dueDate
-        );
+        if (planRemaining > 0) {
+          // 2. Automatically generate next month's payment record (Requirement 3)
+          nextInstallment = await generateNextMonthInstallment(
+            feePlan._id,
+            installment.installmentNumber,
+            installment.dueDate,
+            planRemaining
+          );
+        } else {
+          // Fully paid — stop any remaining pending installments so no future dues appear
+          await MonthlyInstallment.updateMany(
+            { feePlanId: feePlan._id, _id: { $ne: installment._id }, status: { $in: ['Pending', 'Unpaid', 'Partially Paid', 'Carried Forward'] } },
+            { status: 'Stopped' }
+          );
+        }
       } else {
         installment.status = 'Partially Paid';
         if (isCurrentActiveCourse) {
@@ -786,6 +795,13 @@ exports.recordPayment = async (req, res) => {
       transaction.receiptNumber = receiptNumber;
       await transaction.save();
 
+      // Compute cumulative verified payments for this exact enrollment (excluding current txn for previousBalance)
+      const currentTxnAmt = Number(amount) || 0;
+      const previousVerifiedPayments = Math.max(0, planTotalPaid - currentTxnAmt);
+      const totalCourseFee = Number(feePlan.totalAgreedFee || 0);
+      const previousBalance = Math.max(0, totalCourseFee - previousVerifiedPayments);
+      const cumulativeRemaining = Math.max(0, totalCourseFee - planTotalPaid);
+
       receipt = await PaymentReceipt.create({
         receiptNumber,
         transactionId: transaction._id,
@@ -797,17 +813,22 @@ exports.recordPayment = async (req, res) => {
         studentEmail: feePlan.studentEmail,
         category: feePlan.category,
         programName: feePlan.programName,
-        amountReceived: Number(amount),
+        amountReceived: currentTxnAmt,
         principalAmount: allocation.principalAllocated,
         lateFeeAmount: 0,
         paymentMethod,
         paymentReference: transaction.referenceId,
         paymentDate,
-        previousBalance: feePlan.totalAgreedFee,
-        remainingPrincipal: Math.max(0, feePlan.totalAgreedFee - (installment.principalPaid)),
+        totalCourseFee,
+        previousVerifiedPayments,
+        totalAmountPaid: planTotalPaid,
+        previousBalance,
+        remainingPrincipal: cumulativeRemaining,
         outstandingLateFees: 0,
-        totalAmountPayable: Math.max(0, feePlan.totalAgreedFee - (installment.principalPaid)),
-        nextDueDate: nextInstallment ? nextInstallment.dueDate : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        totalAmountPayable: cumulativeRemaining,
+        nextDueDate: cumulativeRemaining === 0
+          ? null
+          : (nextInstallment ? nextInstallment.dueDate : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)),
         isDummy: false
       });
 
@@ -861,6 +882,7 @@ exports.verifyPayment = async (req, res) => {
     transaction.verifiedBy = req.user?._id;
     transaction.verifiedByName = req.user?.name || 'Administrator';
     transaction.verifiedAt = new Date();
+    await transaction.save();
 
     // Allocate & update installment
     installment.principalPaid += (transaction.principalAllocated || transaction.amount);
@@ -870,6 +892,37 @@ exports.verifyPayment = async (req, res) => {
     installment.status = remainingP === 0 ? 'Paid' : 'Partially Paid';
     if (remainingP === 0) installment.overdueDays = 0;
     await installment.save();
+
+    // Recompute cumulative verified payments strictly for this enrollment's FeePlan
+    const planVerifiedTxns = await PaymentTransaction.find({ feePlanId: feePlan._id, status: 'Verified' }).select('amount').lean();
+    const planTotalPaid = planVerifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const totalCourseFee = Number(feePlan.totalAgreedFee || 0);
+    const planRemaining = Math.max(0, totalCourseFee - planTotalPaid);
+    const currentTxnAmt = Number(transaction.amount || 0);
+    const previousVerifiedPayments = Math.max(0, planTotalPaid - currentTxnAmt);
+    const previousBalance = Math.max(0, totalCourseFee - previousVerifiedPayments);
+
+    feePlan.totalPaid = planTotalPaid;
+    feePlan.remainingBalance = planRemaining;
+    feePlan.paymentStatus = planRemaining === 0 && totalCourseFee > 0
+      ? 'Paid'
+      : (planTotalPaid > 0 ? 'Partially Paid' : 'Pending');
+    await feePlan.save();
+
+    let nextInstallment = null;
+    if (remainingP === 0 && planRemaining > 0) {
+      nextInstallment = await generateNextMonthInstallment(
+        feePlan._id,
+        installment.installmentNumber,
+        installment.dueDate,
+        planRemaining
+      );
+    } else if (planRemaining === 0) {
+      await MonthlyInstallment.updateMany(
+        { feePlanId: feePlan._id, _id: { $ne: installment._id }, status: { $in: ['Pending', 'Unpaid', 'Partially Paid', 'Carried Forward'] } },
+        { status: 'Stopped' }
+      );
+    }
 
     // Issue receipt
     const receiptCount = await PaymentReceipt.countDocuments();
@@ -888,17 +941,23 @@ exports.verifyPayment = async (req, res) => {
       studentEmail: feePlan.studentEmail,
       category: feePlan.category,
       programName: feePlan.programName,
-      amountReceived: transaction.amount,
-      principalAmount: transaction.principalAllocated || transaction.amount,
+      amountReceived: currentTxnAmt,
+      principalAmount: transaction.principalAllocated || currentTxnAmt,
       lateFeeAmount: transaction.lateFeeAllocated || 0,
       paymentMethod: transaction.paymentMethod,
       paymentReference: transaction.referenceId,
       paymentDate: transaction.paymentDate,
-      previousBalance: feePlan.totalAgreedFee,
-      remainingPrincipal: Math.max(0, feePlan.totalAgreedFee - installment.principalPaid),
+      totalCourseFee,
+      previousVerifiedPayments,
+      totalAmountPaid: planTotalPaid,
+      previousBalance,
+      remainingPrincipal: planRemaining,
       outstandingLateFees: Math.max(0, installment.lateFeeAccrued - installment.lateFeePaid),
-      totalAmountPayable: Math.max(0, feePlan.totalAgreedFee - installment.principalPaid),
-      isDummy: true
+      totalAmountPayable: planRemaining,
+      nextDueDate: planRemaining === 0
+        ? null
+        : (nextInstallment ? nextInstallment.dueDate : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)),
+      isDummy: false
     });
 
     // Send Mock Receipt Email
@@ -1059,23 +1118,228 @@ exports.configureFeePlan = async (req, res) => {
 // GET /api/payments/tutor/assigned-followups
 exports.getTutorPaymentFollowups = async (req, res) => {
   try {
-    const pendingInstallments = await MonthlyInstallment.find({
-      status: { $in: ['Pending', 'Partially Paid', 'Partial', 'Unpaid'] }
-    }).populate('feePlanId');
+    const tutorId = req.user?._id;
+    const isAdmin = req.user?.role === 'admin';
 
-    const pendingTxns = await PaymentTransaction.find({
-      status: 'Pending Verification'
+    // Parse month/year filter (defaults to current month & year)
+    const now = new Date();
+    const rawMonth = req.query.month;
+    const rawYear = req.query.year;
+    const filterAllMonths = rawMonth === 'all';
+    const selectedMonth = filterAllMonths ? null : (rawMonth ? Number(rawMonth) : (now.getMonth() + 1));
+    const selectedYear = filterAllMonths ? null : (rawYear ? Number(rawYear) : now.getFullYear());
+
+    // 1. Identify genuinely assigned, active students for this tutor
+    const tutorBatches = isAdmin
+      ? []
+      : await Batch.find({ trainerId: tutorId }).select('_id').lean();
+    const tutorBatchIds = tutorBatches.map(b => b._id);
+
+    const profileQuery = isAdmin
+      ? {}
+      : {
+          $or: [
+            { assignedTutorId: tutorId },
+            { 'enrolledCourses.assignedTutorId': tutorId },
+            ...(tutorBatchIds.length > 0 ? [{ batchId: { $in: tutorBatchIds } }] : [])
+          ]
+        };
+
+    const rawProfiles = await StudentProfile.find(profileQuery)
+      .populate('userId', 'name email studentId isActive')
+      .lean();
+
+    const activeProfiles = rawProfiles.filter(p => p.userId && p.userId.isActive !== false);
+    const assignedUserIds = activeProfiles.map(p => p.userId._id);
+    const assignedUserIdSet = new Set(assignedUserIds.map(id => String(id)));
+
+    // Build set of (studentId::courseId) pairs genuinely assigned to this tutor
+    const assignedStudentCourseSet = new Set();
+    const tutorIdStr = tutorId ? String(tutorId) : '';
+    const batchIdSet = new Set(tutorBatchIds.map(id => String(id)));
+
+    for (const p of activeProfiles) {
+      const uid = String(p.userId._id);
+      if (isAdmin) {
+        if (p.enrolledCourseId) assignedStudentCourseSet.add(`${uid}::${String(p.enrolledCourseId)}`);
+        (p.enrolledCourses || []).forEach(ec => {
+          if (ec.courseId) assignedStudentCourseSet.add(`${uid}::${String(ec.courseId)}`);
+        });
+      } else {
+        const pTutorMatch = (p.assignedTutorId && String(p.assignedTutorId) === tutorIdStr) ||
+          (p.batchId && batchIdSet.has(String(p.batchId)));
+        if (pTutorMatch && p.enrolledCourseId) {
+          assignedStudentCourseSet.add(`${uid}::${String(p.enrolledCourseId)}`);
+        }
+        (p.enrolledCourses || []).forEach(ec => {
+          const ecTutorMatch = (ec.assignedTutorId && String(ec.assignedTutorId) === tutorIdStr) ||
+            (ec.batchId && batchIdSet.has(String(ec.batchId))) ||
+            pTutorMatch;
+          if (ecTutorMatch && ec.courseId && ec.enrollmentStatus !== 'Discontinued' && ec.courseStatus !== 'Discontinued') {
+            assignedStudentCourseSet.add(`${uid}::${String(ec.courseId)}`);
+          }
+        });
+      }
+    }
+
+    // 2. Fetch valid, non-dummy FeePlans for assigned active students
+    const feePlans = assignedUserIds.length > 0
+      ? await FeePlan.find({
+          studentId: { $in: assignedUserIds },
+          isDummy: { $ne: true }
+        }).lean()
+      : [];
+
+    const validFeePlans = feePlans.filter(fp => {
+      if (!assignedUserIdSet.has(String(fp.studentId))) return false;
+      if (isAdmin) return true;
+      if (fp.assignedTutorId && String(fp.assignedTutorId) === tutorIdStr) return true;
+      if (fp.courseId && assignedStudentCourseSet.has(`${String(fp.studentId)}::${String(fp.courseId)}`)) return true;
+      return assignedStudentCourseSet.size === 0;
     });
 
-    const reminderHistory = await PaymentReminderLog.find().sort({ sentAt: -1 }).limit(20);
+    const validPlanMap = new Map(validFeePlans.map(fp => [String(fp._id), fp]));
+    const validPlanIds = validFeePlans.map(fp => fp._id);
+
+    // 3. Fetch only genuine pending installments linked to valid assigned FeePlans
+    const rawPendingInstallments = validPlanIds.length > 0
+      ? await MonthlyInstallment.find({
+          feePlanId: { $in: validPlanIds },
+          isDummy: { $ne: true },
+          status: { $in: ['Pending', 'Partially Paid', 'Partial', 'Unpaid', 'Carried Forward'] }
+        })
+          .sort({ dueDate: 1, installmentNumber: 1 })
+          .lean()
+      : [];
+
+    const verifiedPaidByPlan = new Map();
+    const allVerifiedForPlans = validPlanIds.length > 0
+      ? await PaymentTransaction.find({ feePlanId: { $in: validPlanIds }, status: 'Verified' }).select('feePlanId amount').lean()
+      : [];
+    allVerifiedForPlans.forEach(t => {
+      const k = String(t.feePlanId);
+      verifiedPaidByPlan.set(k, (verifiedPaidByPlan.get(k) || 0) + (Number(t.amount) || 0));
+    });
+
+    const pendingInstallments = rawPendingInstallments
+      .filter(inst => {
+        const plan = validPlanMap.get(String(inst.feePlanId));
+        if (!plan) return false;
+        if (plan.paymentStatus === 'Paid' || plan.status === 'Completed' || plan.status === 'Discontinued') return false;
+        const totalFee = Number(plan.totalAgreedFee || 0);
+        const verifiedPaid = verifiedPaidByPlan.get(String(plan._id)) || 0;
+        if (totalFee > 0 && verifiedPaid >= totalFee) return false;
+        const principalDue = Math.max(0, (inst.principalAmount || 0) - (inst.principalPaid || 0));
+        return principalDue > 0;
+      })
+      .map(inst => ({
+        ...inst,
+        feePlanId: validPlanMap.get(String(inst.feePlanId))
+      }));
+
+    // 4. Fetch all real transactions for these assigned students/plans for month-wise collection
+    const allAssignedTxns = validPlanIds.length > 0
+      ? await PaymentTransaction.find({
+          studentId: { $in: assignedUserIds },
+          feePlanId: { $in: validPlanIds },
+          isDummy: { $ne: true }
+        })
+          .sort({ paymentDate: -1, createdAt: -1 })
+          .lean()
+      : [];
+
+    const getTxnMonthYear = (txn) => {
+      const d = new Date(txn.paymentDate || txn.verifiedAt || txn.createdAt);
+      if (isNaN(d.getTime())) return null;
+      return { month: d.getMonth() + 1, year: d.getFullYear(), date: d };
+    };
+
+    const isInSelectedMonth = (dateVal) => {
+      if (filterAllMonths) return true;
+      const d = new Date(dateVal);
+      if (isNaN(d.getTime())) return false;
+      return (d.getMonth() + 1) === selectedMonth && d.getFullYear() === selectedYear;
+    };
+
+    // Build available months list dynamically from transactions + installments + current month
+    const monthKeySet = new Map();
+    const addMonthOption = (m, y) => {
+      if (!m || !y) return;
+      const key = `${y}-${String(m).padStart(2, '0')}`;
+      if (!monthKeySet.has(key)) {
+        const label = new Date(y, m - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
+        monthKeySet.set(key, { year: y, month: m, key, label });
+      }
+    };
+    addMonthOption(now.getMonth() + 1, now.getFullYear());
+    allAssignedTxns.forEach(t => {
+      const my = getTxnMonthYear(t);
+      if (my) addMonthOption(my.month, my.year);
+    });
+    pendingInstallments.forEach(inst => {
+      const d = new Date(inst.dueDate);
+      if (!isNaN(d.getTime())) addMonthOption(d.getMonth() + 1, d.getFullYear());
+    });
+    const availableMonths = Array.from(monthKeySet.values()).sort((a, b) => b.key.localeCompare(a.key));
+
+    const monthlyTransactions = allAssignedTxns
+      .filter(t => isInSelectedMonth(t.paymentDate || t.verifiedAt || t.createdAt))
+      .map(t => {
+        const plan = validPlanMap.get(String(t.feePlanId));
+        return {
+          ...t,
+          studentName: t.studentName || plan?.studentName || 'Student',
+          studentCode: t.studentCode || plan?.studentCode || '',
+          programName: t.programName || plan?.programName || 'Course'
+        };
+      });
+
+    const verifiedMonthlyTxns = monthlyTransactions.filter(t => t.status === 'Verified');
+    const pendingVerificationMonthlyTxns = monthlyTransactions.filter(t => t.status === 'Pending Verification');
+    const rejectedMonthlyTxns = monthlyTransactions.filter(t => t.status === 'Rejected');
+
+    const monthlyVerifiedCollected = verifiedMonthlyTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const monthlyPaidStudentsCount = new Set(verifiedMonthlyTxns.map(t => String(t.studentId))).size;
+    const monthlyPendingVerificationAmount = pendingVerificationMonthlyTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+
+    const monthlyPendingInstallments = pendingInstallments.filter(inst => isInSelectedMonth(inst.dueDate));
+    const monthlyPendingAmount = monthlyPendingInstallments.reduce(
+      (sum, inst) => sum + Math.max(0, (inst.principalAmount || 0) - (inst.principalPaid || 0)),
+      0
+    );
+
+    const pendingTxns = allAssignedTxns.filter(t => t.status === 'Pending Verification');
+
+    const reminderHistory = validPlanIds.length > 0
+      ? await PaymentReminderLog.find({
+          studentId: { $in: assignedUserIds }
+        }).sort({ sentAt: -1 }).limit(20).lean()
+      : [];
 
     return res.json({
       success: true,
       data: {
-        overdueInstallments: pendingInstallments, // legacy alias for frontend compatibility
+        overdueInstallments: pendingInstallments,
         pendingInstallments,
         pendingTransactions: pendingTxns,
-        reminderHistory
+        reminderHistory,
+        availableMonths,
+        selectedFilter: {
+          month: selectedMonth,
+          year: selectedYear,
+          allMonths: filterAllMonths
+        },
+        monthlySummary: {
+          verifiedCollected: monthlyVerifiedCollected,
+          verifiedCount: verifiedMonthlyTxns.length,
+          paidStudentsCount: monthlyPaidStudentsCount,
+          pendingAmount: monthlyPendingAmount,
+          pendingInstallmentsCount: monthlyPendingInstallments.length,
+          pendingVerificationAmount: monthlyPendingVerificationAmount,
+          pendingVerificationCount: pendingVerificationMonthlyTxns.length,
+          rejectedCount: rejectedMonthlyTxns.length
+        },
+        monthlyTransactions
       }
     });
   } catch (err) {
@@ -1109,18 +1373,27 @@ exports.getStudentMyPayments = async (req, res) => {
     ]);
 
     let totalAgreed = 0;
+    let totalPaid = 0;
     let totalDownPayment = 0;
-    let totalInstallmentPaid = 0;
 
     feePlans.forEach(p => {
-      totalAgreed += (p.totalAgreedFee || 0);
-      totalDownPayment += (p.downPaymentCollected || 0);
-    });
-    installments.forEach(i => {
-      totalInstallmentPaid += (i.principalPaid || 0);
+      const agreed = Number(p.totalAgreedFee || 0);
+      totalAgreed += agreed;
+      totalDownPayment += Number(p.downPaymentCollected || 0);
+
+      const planVerifiedTxns = transactions.filter(
+        t => String(t.feePlanId) === String(p._id) && t.status === 'Verified'
+      );
+      if (planVerifiedTxns.length > 0) {
+        totalPaid += planVerifiedTxns.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      } else {
+        const planInstPaid = installments
+          .filter(i => String(i.feePlanId) === String(p._id))
+          .reduce((sum, i) => sum + (Number(i.principalPaid) || 0), 0);
+        totalPaid += Number(p.downPaymentCollected || 0) + planInstPaid;
+      }
     });
 
-    const totalPaid = totalDownPayment + totalInstallmentPaid;
     const remainingPrincipal = Math.max(0, totalAgreed - totalPaid);
 
     return res.json({
